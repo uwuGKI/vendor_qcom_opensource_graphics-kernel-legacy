@@ -5,28 +5,28 @@
 
 #include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/mailbox_client.h>
-#include <linux/msm-bus.h>
+#include <linux/of_device.h>
 #include <linux/of_platform.h>
+#include <linux/qcom-iommu-util.h>
 #include <linux/regulator/consumer.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <soc/qcom/cmd-db.h>
+#include <asm/unaligned.h>
 
 #include "adreno.h"
+#include "kgsl_bus.h"
 #include "kgsl_device.h"
 #include "kgsl_gmu.h"
 
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX "kgsl."
-
-struct gmu_iommu_context {
-	const char *name;
-	struct device *dev;
-	struct iommu_domain *domain;
-};
 
 #define DUMPMEM_SIZE SZ_16K
 
@@ -57,11 +57,6 @@ static const struct gmu_vma_entry gmu_vma[] = {
 	[GMU_NONCACHED_KERNEL] = { .start = 0x60000000, .size = SZ_512M },
 	[GMU_NONCACHED_USER] = { .start = 0x80000000, .size = SZ_1G },
 	[GMU_MEM_TYPE_MAX] = { .start = 0x0, .size = 0x0 },
-};
-
-struct gmu_iommu_context gmu_ctx[] = {
-	[GMU_CONTEXT_USER] = { .name = "gmu_user" },
-	[GMU_CONTEXT_KERNEL] = { .name = "gmu_kernel" }
 };
 
 /*
@@ -113,45 +108,53 @@ static int gmu_kernel_fault_handler(struct iommu_domain *domain,
 	return _gmu_iommu_fault_handler(dev, addr, flags, "gmu_kernel");
 }
 
-static int gmu_user_fault_handler(struct iommu_domain *domain,
-		struct device *dev, unsigned long addr, int flags, void *token)
-{
-	return _gmu_iommu_fault_handler(dev, addr, flags, "gmu_user");
-}
-
 static void free_gmu_mem(struct gmu_device *gmu,
 		struct gmu_memdesc *md)
 {
 	/* Free GMU image memory */
 	if (md->hostptr)
-		dma_free_attrs(&gmu->pdev->dev, (size_t) md->size,
-				(void *)md->hostptr, md->physaddr, 0);
+		dma_free_coherent(&gmu->pdev->dev, md->size, md->hostptr,
+				md->dma_addr);
 	memset(md, 0, sizeof(*md));
 }
 
 static int alloc_and_map(struct gmu_device *gmu, struct gmu_memdesc *md,
 		unsigned int attrs)
 {
+	struct device *dev = &gmu->pdev->dev;
+	struct sg_table sgt;
+	ssize_t mapped;
 	int ret;
-	struct iommu_domain *domain;
 
-	domain = gmu_ctx[md->ctx_idx].domain;
+	/* The SDM845 5.15 binding exposes only the GMU kernel stream. */
+	if (md->ctx_idx != GMU_CONTEXT_KERNEL)
+		return -EOPNOTSUPP;
+	if (!gmu->domain)
+		return -ENODEV;
 
-	md->hostptr = dma_alloc_attrs(&gmu->pdev->dev, (size_t) md->size,
-		&md->physaddr, GFP_KERNEL, 0);
+	md->hostptr = dma_alloc_coherent(dev, md->size, &md->dma_addr, GFP_KERNEL);
 
 	if (md->hostptr == NULL)
 		return -ENOMEM;
 
-	ret = iommu_map(domain, md->gmuaddr, md->physaddr, md->size, attrs);
+	/* Resolve backing pages; the DMA allocator may return an IOVA. */
+	ret = dma_get_sgtable(dev, &sgt, md->hostptr, md->dma_addr, md->size);
+	if (ret)
+		goto free_mem;
 
-	if (ret) {
-		dev_err(&gmu->pdev->dev,
-				"gmu map err: gaddr=0x%016llX, paddr=0x%pa\n",
-				md->gmuaddr, &(md->physaddr));
-		free_gmu_mem(gmu, md);
-	}
+	mapped = iommu_map_sg(gmu->domain, md->gmuaddr, sgt.sgl, sgt.orig_nents,
+			attrs);
+	sg_free_table(&sgt);
+	if (mapped == (ssize_t)md->size)
+		return 0;
+	if (mapped > 0)
+		iommu_unmap(gmu->domain, md->gmuaddr, mapped);
+	ret = mapped < 0 ? mapped : -EIO;
 
+free_mem:
+	dev_err(dev, "GMU mapping failed at %#llx (%llu bytes): %d\n",
+		md->gmuaddr, md->size, ret);
+	free_gmu_mem(gmu, md);
 	return ret;
 }
 
@@ -275,95 +278,40 @@ static struct gmu_memdesc *allocate_gmu_kmem(struct gmu_device *gmu,
 	return md;
 }
 
-static int gmu_iommu_cb_probe(struct gmu_device *gmu,
-		struct gmu_iommu_context *ctx,
-		struct device_node *node)
+static int gmu_iommu_init(struct gmu_device *gmu)
 {
-	struct platform_device *pdev = of_find_device_by_node(node);
-	struct device *dev;
+	struct device *dev = &gmu->pdev->dev;
+	struct iommu_domain *domain;
 	int ret;
-	int no_stall = 1;
 
-	dev = &pdev->dev;
-	of_dma_configure(dev, node, true);
+	/* This auxiliary device does not pass through platform driver probe. */
+	ret = of_dma_configure(dev, dev->of_node, true);
+	if (ret)
+		return dev_err_probe(dev, ret, "GMU DMA configuration\n");
 
-	ctx->dev = dev;
-	ctx->domain = iommu_domain_alloc(&platform_bus_type);
-	if (ctx->domain == NULL) {
-		dev_err(&gmu->pdev->dev, "gmu iommu fail to alloc %s domain\n",
-			ctx->name);
-		return -ENODEV;
-	}
+	/* of_dma_configure() can hide IOMMU errors other than probe deferral. */
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || !iommu_is_dma_domain(domain))
+		return dev_err_probe(dev, -ENODEV, "GMU missing DMA IOMMU domain\n");
 
-	/*
-	 * Disable stall on fault for the GMU context bank.
-	 * This sets SCTLR.CFCFG = 0.
-	 * Also note that, the smmu driver sets SCTLR.HUPCF = 0 by default.
-	 */
-	iommu_domain_set_attr(ctx->domain,
-		DOMAIN_ATTR_FAULT_MODEL_NO_STALL, &no_stall);
+	domain = iommu_domain_alloc(&platform_bus_type);
+	if (!domain)
+		return dev_err_probe(dev, -ENODEV, "GMU IOMMU domain\n");
 
-	ret = iommu_attach_device(ctx->domain, dev);
-	if (ret) {
-		dev_err(&gmu->pdev->dev, "gmu iommu fail to attach %s device\n",
-			ctx->name);
-		iommu_domain_free(ctx->domain);
-	}
+	ret = qcom_iommu_set_fault_model(domain, QCOM_IOMMU_FAULT_MODEL_NO_STALL);
+	if (ret)
+		goto free_domain;
+	ret = iommu_attach_device(domain, dev);
+	if (ret)
+		goto free_domain;
 
-	return ret;
-}
-
-static struct {
-	const char *compatible;
-	int index;
-	iommu_fault_handler_t hdlr;
-} cbs[] = {
-	{ "qcom,smmu-gmu-user-cb",
-		GMU_CONTEXT_USER,
-		gmu_user_fault_handler,
-	},
-	{ "qcom,smmu-gmu-kernel-cb",
-		GMU_CONTEXT_KERNEL,
-		gmu_kernel_fault_handler,
-	},
-};
-
-/*
- * gmu_iommu_init() - probe IOMMU context banks used by GMU
- * and attach GMU device
- * @gmu: Pointer to GMU device
- * @node: Pointer to GMU device node
- */
-static int gmu_iommu_init(struct gmu_device *gmu, struct device_node *node)
-{
-	struct device_node *child;
-	struct gmu_iommu_context *ctx = NULL;
-	int ret, i;
-
-	of_platform_populate(node, NULL, NULL, &gmu->pdev->dev);
-
-	for (i = 0; i < ARRAY_SIZE(cbs); i++) {
-		child = of_find_compatible_node(node, NULL, cbs[i].compatible);
-		if (child) {
-			ctx = &gmu_ctx[cbs[i].index];
-			ret = gmu_iommu_cb_probe(gmu, ctx, child);
-			if (ret)
-				return ret;
-			iommu_set_fault_handler(ctx->domain,
-					cbs[i].hdlr, ctx);
-			}
-		}
-
-	for (i = 0; i < ARRAY_SIZE(gmu_ctx); i++) {
-		if (gmu_ctx[i].domain == NULL) {
-			dev_err(&gmu->pdev->dev,
-				"Missing GMU %s context bank node\n",
-				gmu_ctx[i].name);
-			return -EINVAL;
-		}
-	}
-
+	iommu_set_fault_handler(domain, gmu_kernel_fault_handler, gmu);
+	gmu->domain = domain;
 	return 0;
+
+free_domain:
+	iommu_domain_free(domain);
+	return dev_err_probe(dev, ret, "GMU kernel IOMMU setup\n");
 }
 
 /*
@@ -375,7 +323,6 @@ static void gmu_memory_close(struct gmu_device *gmu)
 {
 	int i;
 	struct gmu_memdesc *md;
-	struct gmu_iommu_context *ctx;
 
 	gmu->hfi_mem = NULL;
 	gmu->dump_mem = NULL;
@@ -388,28 +335,21 @@ static void gmu_memory_close(struct gmu_device *gmu)
 			continue;
 
 		md = &gmu->kmem_entries[i];
-		ctx = &gmu_ctx[md->ctx_idx];
-
-		if (!ctx->domain)
-			continue;
-
-		if (md->gmuaddr && md->mem_type != GMU_ITCM &&
-				md->mem_type != GMU_DTCM)
-			iommu_unmap(ctx->domain, md->gmuaddr, md->size);
+		if (md->hostptr)
+			iommu_unmap(gmu->domain, md->gmuaddr, md->size);
 
 		free_gmu_mem(gmu, md);
 
 		clear_bit(i, &gmu->kmem_bitmap);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(gmu_ctx); i++) {
-		ctx = &gmu_ctx[i];
-
-		if (ctx->domain) {
-			iommu_detach_device(ctx->domain, ctx->dev);
-			iommu_domain_free(ctx->domain);
-		}
+	if (gmu->domain) {
+		iommu_detach_device(gmu->domain, &gmu->pdev->dev);
+		iommu_domain_free(gmu->domain);
+		gmu->domain = NULL;
 	}
+	next_uncached_kernel_alloc = 0;
+	next_uncached_user_alloc = 0;
 }
 
 static enum gmu_mem_type gmu_get_blk_memtype(struct gmu_device *gmu,
@@ -561,7 +501,7 @@ static int gmu_dcvs_set(struct kgsl_device *device,
 			adreno_set_gpu_fault(adreno_dev, ADRENO_GMU_FAULT);
 			adreno_set_gpu_fault(adreno_dev,
 				ADRENO_GMU_FAULT_SKIP_SNAPSHOT);
-			adreno_dispatcher_schedule(device);
+			device->ftbl->schedule_dispatcher(device);
 		}
 	}
 
@@ -597,22 +537,24 @@ enum rpmh_vote_type {
 static int rpmh_arc_cmds(struct gmu_device *gmu,
 		struct rpmh_arc_vals *arc, const char *res_id)
 {
-	unsigned int len;
+	const u8 *data;
+	size_t len;
+	unsigned int i;
 
 	memset(arc, 0, sizeof(*arc));
 
-	len = cmd_db_read_aux_data_len(res_id);
-	if (len == 0)
-		return -EINVAL;
+	data = cmd_db_read_aux_data(res_id, &len);
+	if (IS_ERR(data))
+		return PTR_ERR(data);
 
-	if (len > (MAX_GX_LEVELS << 1)) {
+	if (!len || len % sizeof(arc->val[0]) || len > sizeof(arc->val)) {
 		dev_err(&gmu->pdev->dev,
-			"gfx cmddb size %d larger than alloc buf %d of %s\n",
-			len, (MAX_GX_LEVELS << 1), res_id);
+			"Invalid cmd-db ARC table size %zu for %s\n", len, res_id);
 		return -EINVAL;
 	}
 
-	cmd_db_read_aux_data(res_id, (uint8_t *)arc->val, len);
+	for (i = 0; i < len / sizeof(arc->val[0]); i++)
+		arc->val[i] = get_unaligned_le16(data + i * sizeof(arc->val[0]));
 
 	/*
 	 * cmd_db_read_aux_data() gives us a zero-padded table of
@@ -716,15 +658,12 @@ static int rpmh_arc_votes_init(struct kgsl_device *device,
 {
 	unsigned int num_freqs;
 	u16 vlvl_tbl[MAX_GX_LEVELS];
-	unsigned int *freq_tbl;
 	int i;
-	struct dev_pm_opp *opp;
 
 	if (type == GMU_ARC_VOTE)
 		return rpmh_gmu_arc_votes_init(gmu, pri_rail, sec_rail);
 
 	num_freqs = gmu->num_gpupwrlevels;
-	freq_tbl = gmu->gpu_freqs;
 
 	if (num_freqs > pri_rail->num || num_freqs > MAX_GX_LEVELS) {
 		dev_err(&gmu->pdev->dev,
@@ -732,71 +671,31 @@ static int rpmh_arc_votes_init(struct kgsl_device *device,
 		return -EINVAL;
 	}
 
-	memset(vlvl_tbl, 0, sizeof(vlvl_tbl));
-
-	/* Get the values from OPP API */
-	for (i = 0; i < num_freqs; i++) {
-		/* Hardcode VLVL 0 because it is not present in OPP */
-		if (freq_tbl[i] == 0) {
-			vlvl_tbl[i] = 0;
-			continue;
-		}
-
-		opp = dev_pm_opp_find_freq_exact(&device->pdev->dev,
-			freq_tbl[i], true);
-
-		if (IS_ERR(opp)) {
-			dev_err(&gmu->pdev->dev,
-				"Failed to find opp freq %d for GPU\n",
-				freq_tbl[i]);
-			return PTR_ERR(opp);
-		}
-
-		vlvl_tbl[i] = dev_pm_opp_get_voltage(opp);
-		dev_pm_opp_put(opp);
-	}
+	/* GMU and its ARC table both run in ascending-frequency order. */
+	for (i = 0; i < num_freqs; i++)
+		vlvl_tbl[i] = device->pwrctrl.pwrlevels[num_freqs - 1 - i].arc_level;
 
 	return setup_volt_dependency_tbl(gmu->rpmh_votes.gx_votes, pri_rail,
 						sec_rail, vlvl_tbl, num_freqs);
 }
 
-/*
- * build_rpmh_bw_votes() - build TCS commands to vote for bandwidth.
- * Each command sets frequency of a node along path to DDR or CNOC.
- * @rpmh_vote: Pointer to RPMh vote needed by GMU to set BW via RPMh
- * @num_usecases: Number of BW use cases (or BW levels)
- * @handle: Provided by bus driver. It contains TCS command sets for
- * all BW use cases of a bus client.
- */
-static void build_rpmh_bw_votes(struct gmu_bw_votes *rpmh_vote,
-		unsigned int num_usecases, struct msm_bus_tcs_handle handle)
+static int build_rpmh_bw_votes(struct device *dev, struct gmu_bw_votes *votes,
+		bool cnoc, const u32 *levels, size_t count)
 {
-	struct msm_bus_tcs_usecase *tmp;
-	int i, j;
+	int ret;
 
-	for (i = 0; i < num_usecases; i++) {
-		tmp = &handle.usecases[i];
-		for (j = 0; j < tmp->num_cmds; j++) {
-			if (!i) {
-			/*
-			 * Wait bitmask and TCS command addresses are
-			 * same for all bw use cases. To save data volume
-			 * exchanged between driver and GMU, only
-			 * transfer bitmasks and TCS command addresses
-			 * of first set of bw use case
-			 */
-				rpmh_vote->cmds_per_bw_vote = tmp->num_cmds;
-				rpmh_vote->cmds_wait_bitmask =
-						tmp->cmds[j].wait ?
-						rpmh_vote->cmds_wait_bitmask
-						| BIT(i)
-						: rpmh_vote->cmds_wait_bitmask
-						& (~BIT(i));
-				rpmh_vote->cmd_addrs[j] = tmp->cmds[j].addr;
-			}
-			rpmh_vote->cmd_data[i][j] = tmp->cmds[j].data;
-		}
-	}
+	if (count > ARRAY_SIZE(votes->cmd_data))
+		return -EINVAL;
+	ret = kgsl_legacy_a630_tcs(dev, cnoc, levels, count, votes->cmd_addrs,
+		ARRAY_SIZE(votes->cmd_addrs), &votes->cmd_data[0][0],
+		&votes->cmds_wait_bitmask);
+	if (ret < 0)
+		return ret;
+	if (cnoc && ret > MAX_CNOC_CMDS)
+		return -EINVAL;
+
+	votes->cmds_per_bw_vote = ret;
+	return 0;
 }
 
 static void build_bwtable_cmd_cache(struct gmu_device *gmu)
@@ -830,59 +729,50 @@ static void build_bwtable_cmd_cache(struct gmu_device *gmu)
 				votes->cnoc_votes.cmd_data[i][j];
 }
 
-/*
- * gmu_bus_vote_init - initialized RPMh votes needed for bw scaling by GMU.
- * @gmu: Pointer to GMU device
- * @pwr: Pointer to KGSL power controller
- */
-static int gmu_bus_vote_init(struct gmu_device *gmu, struct kgsl_pwrctrl *pwr)
+static int gmu_bus_vote_init(struct kgsl_device *device, struct gmu_device *gmu)
 {
-	struct msm_bus_tcs_usecase *usecases;
-	struct msm_bus_tcs_handle hdl;
 	struct rpmh_votes_t *votes = &gmu->rpmh_votes;
+	struct device_node *node = device->pdev->dev.of_node;
+	u32 cnoc_levels[MAX_CNOC_LEVELS];
 	int ret;
 
-	usecases  = kcalloc(gmu->num_bwlevels, sizeof(*usecases), GFP_KERNEL);
-	if (!usecases)
-		return -ENOMEM;
+	if (!adreno_is_a630(ADRENO_DEVICE(device)))
+		return -ENODEV;
 
-	hdl.num_usecases = gmu->num_bwlevels;
-	hdl.usecases = usecases;
+	ret = kgsl_legacy_ddr_levels(node, gmu->ddr_levels,
+			ARRAY_SIZE(gmu->ddr_levels));
+	if (ret < 0)
+		return ret;
+	gmu->num_bwlevels = ret;
 
-	/*
-	 * Query TCS command set for each use case defined in GPU b/w table
-	 */
-	ret = msm_bus_scale_query_tcs_cmd_all(&hdl, gmu->pcl);
+	ret = of_property_count_u32_elems(node, "qcom,bus-table-cnoc");
+	if (ret != MAX_CNOC_LEVELS)
+		return ret < 0 ? ret : -EINVAL;
+	ret = of_property_read_u32_array(node, "qcom,bus-table-cnoc",
+			cnoc_levels, ARRAY_SIZE(cnoc_levels));
 	if (ret)
-		goto out;
+		return ret;
 
-	build_rpmh_bw_votes(&votes->ddr_votes, gmu->num_bwlevels, hdl);
-
-	/*
-	 *Query CNOC TCS command set for each use case defined in cnoc bw table
-	 */
-	ret = msm_bus_scale_query_tcs_cmd_all(&hdl, gmu->ccl);
+	ret = build_rpmh_bw_votes(&gmu->pdev->dev, &votes->ddr_votes, false,
+			gmu->ddr_levels, gmu->num_bwlevels);
 	if (ret)
-		goto out;
-
-	build_rpmh_bw_votes(&votes->cnoc_votes, gmu->num_cnocbwlevels, hdl);
+		return ret;
+	ret = build_rpmh_bw_votes(&gmu->pdev->dev, &votes->cnoc_votes, true,
+			cnoc_levels, ARRAY_SIZE(cnoc_levels));
+	if (ret)
+		return ret;
 
 	build_bwtable_cmd_cache(gmu);
-
-out:
-	kfree(usecases);
-
-	return ret;
+	return 0;
 }
 
-static int gmu_rpmh_init(struct kgsl_device *device,
-		struct gmu_device *gmu, struct kgsl_pwrctrl *pwr)
+static int gmu_rpmh_init(struct kgsl_device *device, struct gmu_device *gmu)
 {
 	struct rpmh_arc_vals gfx_arc, cx_arc, mx_arc;
 	int ret;
 
 	/* Initialize BW tables */
-	ret = gmu_bus_vote_init(gmu, pwr);
+	ret = gmu_bus_vote_init(device, gmu);
 	if (ret)
 		return ret;
 
@@ -927,7 +817,7 @@ static irqreturn_t gmu_irq_handler(int irq, void *data)
 				ADRENO_REG_GMU_AO_HOST_INTERRUPT_MASK,
 				(mask | GMU_INT_WDOG_BITE));
 
-		adreno_gmu_send_nmi(adreno_dev);
+		device->gmu_core.send_nmi(device);
 		/*
 		 * There is sufficient delay for the GMU to have finished
 		 * handling the NMI before snapshot is taken, as the fault
@@ -997,18 +887,18 @@ static int gmu_clocks_probe(struct gmu_device *gmu, struct device_node *node)
 	int i = 0;
 
 	of_property_for_each_string(node, "clock-names", prop, cname) {
-		c = devm_clk_get(&gmu->pdev->dev, cname);
+		if (i >= MAX_GMU_CLKS) {
+			dev_err(&gmu->pdev->dev,
+				"dt: too many GMU clocks defined\n");
+			return -EINVAL;
+		}
+		/* Pair auxiliary-device clock references with gmu_remove(). */
+		c = clk_get(&gmu->pdev->dev, cname);
 
 		if (IS_ERR(c)) {
 			dev_err(&gmu->pdev->dev,
 				"dt: Couldn't get GMU clock: %s\n", cname);
 			return PTR_ERR(c);
-		}
-
-		if (i >= MAX_GMU_CLKS) {
-			dev_err(&gmu->pdev->dev,
-				"dt: too many GMU clocks defined\n");
-			return -EINVAL;
 		}
 
 		gmu->clks[i++] = c;
@@ -1019,41 +909,12 @@ static int gmu_clocks_probe(struct gmu_device *gmu, struct device_node *node)
 
 static int gmu_gpu_bw_probe(struct kgsl_device *device, struct gmu_device *gmu)
 {
-	struct msm_bus_scale_pdata *bus_scale_table =
-		kgsl_get_bus_scale_table(device);
+	struct icc_path *path = kgsl_legacy_ddr_path_get(&device->pdev->dev);
 
-	if (bus_scale_table == NULL) {
-		dev_err(&gmu->pdev->dev, "dt: cannot get bus table\n");
-		return -ENODEV;
-	}
-
-	gmu->num_bwlevels = bus_scale_table->num_usecases;
-	gmu->pcl = msm_bus_scale_register_client(bus_scale_table);
-	if (!gmu->pcl) {
-		dev_err(&gmu->pdev->dev, "dt: cannot register bus client\n");
-		return -ENODEV;
-	}
-
-	return 0;
-}
-
-static int gmu_cnoc_bw_probe(struct gmu_device *gmu)
-{
-	struct msm_bus_scale_pdata *cnoc_table;
-
-	cnoc_table = msm_bus_cl_get_pdata(gmu->pdev);
-	if (cnoc_table == NULL) {
-		dev_err(&gmu->pdev->dev, "dt: cannot get cnoc table\n");
-		return -ENODEV;
-	}
-
-	gmu->num_cnocbwlevels = cnoc_table->num_usecases;
-	gmu->ccl = msm_bus_scale_register_client(cnoc_table);
-	if (!gmu->ccl) {
-		dev_err(&gmu->pdev->dev, "dt: cannot register cnoc client\n");
-		return -ENODEV;
-	}
-
+	if (IS_ERR(path))
+		return dev_err_probe(&gmu->pdev->dev, PTR_ERR(path),
+				"GMU startup DDR path\n");
+	gmu->boot_ddr_path = path;
 	return 0;
 }
 
@@ -1288,6 +1149,18 @@ static void gmu_acd_probe(struct kgsl_device *device, struct gmu_device *gmu,
 }
 
 /* Do not access any GMU registers in GMU probe function */
+static int gmu_request_irq(struct gmu_device *gmu, const char *name,
+		irq_handler_t handler, struct kgsl_device *device)
+{
+	int ret, irq = platform_get_irq_byname(gmu->pdev, name);
+
+	if (irq < 0)
+		return irq;
+	ret = devm_request_irq(&gmu->pdev->dev, irq, handler,
+		IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, name, device);
+	return ret ? ret : irq;
+}
+
 static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 {
 	struct gmu_device *gmu;
@@ -1304,14 +1177,16 @@ static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 	gmu->pdev = of_find_device_by_node(node);
 	if (!gmu->pdev) {
 		kfree(gmu);
-		return -EINVAL;
+		return -EPROBE_DEFER;
 	}
 
 	device->gmu_core.ptr = (void *)gmu;
 	hfi = &gmu->hfi;
+	hfi->hfi_interrupt_num = -1;
+	gmu->gmu_interrupt_num = -1;
+	tasklet_init(&hfi->tasklet, hfi_receiver, (unsigned long)gmu);
+	hfi->kgsldev = device;
 	gmu->load_mode = TCM_BOOT;
-
-	of_dma_configure(&gmu->pdev->dev, node, true);
 
 	/* Set up GMU regulators */
 	ret = gmu_regulators_probe(gmu, node);
@@ -1324,7 +1199,7 @@ static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 		goto error;
 
 	/* Set up GMU IOMMU and shared memory with GMU */
-	ret = gmu_iommu_init(gmu, node);
+	ret = gmu_iommu_init(gmu);
 	if (ret)
 		goto error;
 
@@ -1347,25 +1222,17 @@ static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 	device->gmu_core.reg_len = gmu->reg_len;
 
 	/* Initialize HFI and GMU interrupts */
-	ret = kgsl_request_irq(gmu->pdev, "kgsl_hfi_irq",
+	ret = gmu_request_irq(gmu, "kgsl_hfi_irq",
 			hfi_irq_handler, device);
 	if (ret < 0)
 		goto error;
 	hfi->hfi_interrupt_num = ret;
 
-	ret = kgsl_request_irq(gmu->pdev, "kgsl_gmu_irq",
+	ret = gmu_request_irq(gmu, "kgsl_gmu_irq",
 			gmu_irq_handler, device);
 	if (ret < 0)
 		goto error;
 	gmu->gmu_interrupt_num = ret;
-
-	/* Don't enable GMU interrupts until GMU started */
-	/* We cannot use irq_disable because it writes registers */
-	disable_irq(gmu->gmu_interrupt_num);
-	disable_irq(hfi->hfi_interrupt_num);
-
-	tasklet_init(&hfi->tasklet, hfi_receiver, (unsigned long) gmu);
-	hfi->kgsldev = device;
 
 	gmu->num_gpupwrlevels = pwr->num_pwrlevels;
 
@@ -1380,13 +1247,8 @@ static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 	if (ret)
 		goto error;
 
-	/* Initialize GMU CNOC b/w levels configuration */
-	ret = gmu_cnoc_bw_probe(gmu);
-	if (ret)
-		goto error;
-
 	/* Populates RPMh configurations */
-	ret = gmu_rpmh_init(device, gmu, pwr);
+	ret = gmu_rpmh_init(device, gmu);
 	if (ret)
 		goto error;
 
@@ -1405,7 +1267,7 @@ static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 	gmu_acd_probe(device, gmu, node);
 
 	set_bit(GMU_ENABLED, &device->gmu_core.flags);
-	device->gmu_core.dev_ops = &adreno_a6xx_gmudev;
+	device->gmu_core.dev_ops = device->gmu_core.cm3_ops;
 
 	return 0;
 
@@ -1435,6 +1297,8 @@ static int gmu_enable_clks(struct kgsl_device *device)
 			dev_err(&gmu->pdev->dev,
 					"fail to enable gpucc clk idx %d\n",
 					j);
+			while (j)
+				clk_disable_unprepare(gmu->clks[--j]);
 			return ret;
 		}
 		j++;
@@ -1558,7 +1422,7 @@ static void gmu_snapshot(struct kgsl_device *device)
 	if (test_and_set_bit(GMU_FAULT, &device->gmu_core.flags))
 		return;
 
-	adreno_gmu_send_nmi(adreno_dev);
+	device->gmu_core.send_nmi(device);
 	/* Wait for the NMI to be handled */
 	udelay(100);
 	kgsl_device_snapshot(device, NULL, true);
@@ -1590,6 +1454,30 @@ static int gmu_init(struct kgsl_device *device)
 
 	return 0;
 }
+static int gmu_enable_resources(struct kgsl_device *device)
+{
+	struct gmu_device *gmu = KGSL_GMU_DEVICE(device);
+	int ret = gmu_enable_gdsc(gmu);
+
+	if (ret)
+		return ret;
+	ret = gmu_enable_clks(device);
+	if (ret)
+		gmu_disable_gdsc(device);
+	return ret;
+}
+
+static void gmu_clear_boot_bw(struct gmu_device *gmu)
+{
+	int ret;
+
+	if (!gmu->boot_ddr_path)
+		return;
+	ret = kgsl_legacy_ddr_vote(gmu->boot_ddr_path, 0, 0);
+	if (ret)
+		dev_err(&gmu->pdev->dev, "Failed to clear GMU startup bandwidth: %d\n", ret);
+}
+
 /* To be called to power on both GPU and GMU */
 static int gmu_start(struct kgsl_device *device)
 {
@@ -1598,6 +1486,7 @@ static int gmu_start(struct kgsl_device *device)
 	struct gmu_dev_ops *gmu_dev_ops = GMU_DEVICE_OPS(device);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct gmu_device *gmu = KGSL_GMU_DEVICE(device);
+	unsigned int level = pwr->pwrlevels[pwr->default_pwrlevel].bus_min;
 
 	switch (device->state) {
 	case KGSL_STATE_INIT:
@@ -1606,16 +1495,25 @@ static int gmu_start(struct kgsl_device *device)
 	case KGSL_STATE_SUSPEND:
 		WARN_ON(test_bit(GMU_CLK_ON, &device->gmu_core.flags));
 
-		gmu_enable_gdsc(gmu);
-		gmu_enable_clks(device);
+		if (level >= gmu->num_bwlevels)
+			return -EINVAL;
+
+		ret = gmu_enable_resources(device);
+		if (ret)
+			return ret;
 		gmu_dev_ops->irq_enable(device);
 
 		/* Vote for minimal DDR BW for GMU to init */
-		ret = msm_bus_scale_client_update_request(gmu->pcl,
-				pwr->pwrlevels[pwr->default_pwrlevel].bus_min);
-		if (ret)
+		ret = kgsl_legacy_ddr_vote(gmu->boot_ddr_path, 0,
+				gmu->ddr_levels[level]);
+		if (ret) {
 			dev_err(&gmu->pdev->dev,
 				"Failed to allocate gmu b/w: %d\n", ret);
+			gmu_dev_ops->irq_disable(device);
+			gmu_disable_clks(device);
+			gmu_disable_gdsc(device);
+			return ret;
+		}
 
 		ret = gmu_dev_ops->rpmh_gpu_pwrctrl(device, GMU_FW_START,
 				GMU_COLD_BOOT, 0);
@@ -1631,14 +1529,15 @@ static int gmu_start(struct kgsl_device *device)
 		if (ret)
 			goto error_gmu;
 
-		msm_bus_scale_client_update_request(gmu->pcl, 0);
+		gmu_clear_boot_bw(gmu);
 		break;
 
 	case KGSL_STATE_SLUMBER:
 		WARN_ON(test_bit(GMU_CLK_ON, &device->gmu_core.flags));
 
-		gmu_enable_gdsc(gmu);
-		gmu_enable_clks(device);
+		ret = gmu_enable_resources(device);
+		if (ret)
+			return ret;
 		gmu_dev_ops->irq_enable(device);
 
 		ret = gmu_dev_ops->rpmh_gpu_pwrctrl(device, GMU_FW_START,
@@ -1658,8 +1557,9 @@ static int gmu_start(struct kgsl_device *device)
 	case KGSL_STATE_RESET:
 		gmu_suspend(device);
 
-		gmu_enable_gdsc(gmu);
-		gmu_enable_clks(device);
+		ret = gmu_enable_resources(device);
+		if (ret)
+			return ret;
 		gmu_dev_ops->irq_enable(device);
 
 		ret = gmu_dev_ops->rpmh_gpu_pwrctrl(
@@ -1686,6 +1586,7 @@ error_gmu:
 	if (ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_HFI_USE_REG))
 		gmu_core_dev_oob_clear(device, oob_boot_slumber);
 	gmu_core_snapshot(device);
+	gmu_clear_boot_bw(gmu);
 	return ret;
 }
 
@@ -1726,7 +1627,7 @@ static void gmu_stop(struct kgsl_device *device)
 	gmu_disable_clks(device);
 	gmu_disable_gdsc(device);
 
-	msm_bus_scale_client_update_request(gmu->pcl, 0);
+	gmu_clear_boot_bw(gmu);
 	return;
 
 error:
@@ -1743,32 +1644,25 @@ static void gmu_remove(struct kgsl_device *device)
 {
 	struct gmu_device *gmu = KGSL_GMU_DEVICE(device);
 	struct kgsl_hfi *hfi;
-	int i = 0;
+	int i;
 
 	if (gmu == NULL || gmu->pdev == NULL)
 		return;
 
 	hfi = &gmu->hfi;
 
-	tasklet_kill(&hfi->tasklet);
-
 	gmu_stop(device);
+	if (gmu->gmu_interrupt_num >= 0)
+		devm_free_irq(&gmu->pdev->dev, gmu->gmu_interrupt_num, device);
+	if (hfi->hfi_interrupt_num >= 0)
+		devm_free_irq(&gmu->pdev->dev, hfi->hfi_interrupt_num, device);
+	tasklet_kill(&hfi->tasklet);
 
 	gmu_aop_mailbox_destroy(device);
 
-	while ((i < MAX_GMU_CLKS) && gmu->clks[i]) {
-		gmu->clks[i] = NULL;
-		i++;
-	}
-
-	if (gmu->ccl) {
-		msm_bus_scale_unregister_client(gmu->ccl);
-		gmu->ccl = 0;
-	}
-
-	if (gmu->pcl) {
-		msm_bus_scale_unregister_client(gmu->pcl);
-		gmu->pcl = 0;
+	if (gmu->boot_ddr_path) {
+		icc_put(gmu->boot_ddr_path);
+		gmu->boot_ddr_path = NULL;
 	}
 
 	if (gmu->fw_image) {
@@ -1777,10 +1671,16 @@ static void gmu_remove(struct kgsl_device *device)
 	}
 
 	gmu_memory_close(gmu);
+	if (device->gmu_core.reg_virt) {
+		devm_iounmap(&gmu->pdev->dev, device->gmu_core.reg_virt);
+		device->gmu_core.reg_virt = NULL;
+	}
+	device->gmu_core.reg_len = 0;
+	device->gmu_core.gmu2gpu_offset = 0;
 
 	for (i = 0; i < MAX_GMU_CLKS; i++) {
 		if (gmu->clks[i]) {
-			devm_clk_put(&gmu->pdev->dev, gmu->clks[i]);
+			clk_put(gmu->clks[i]);
 			gmu->clks[i] = NULL;
 		}
 	}
@@ -1797,6 +1697,7 @@ static void gmu_remove(struct kgsl_device *device)
 
 	device->gmu_core.flags = 0;
 	device->gmu_core.ptr = NULL;
+	put_device(&gmu->pdev->dev);
 	gmu->pdev = NULL;
 	kfree(gmu);
 }
@@ -1820,3 +1721,8 @@ struct gmu_core_ops gmu_ops = {
 	.suspend = gmu_suspend,
 	.acd_set = gmu_acd_set,
 };
+
+EXPORT_SYMBOL_GPL(gmu_cache_finalize);
+EXPORT_SYMBOL_GPL(gmu_get_memdesc);
+EXPORT_SYMBOL_GPL(gmu_get_memtype_base);
+EXPORT_SYMBOL_GPL(gmu_prealloc_req);

@@ -28,6 +28,7 @@
 #define KGSL_MAX_REGULATORS 2
 
 #define KGSL_MAX_PWRLEVELS 10
+#define KGSL_MAX_BUSLEVELS 20
 
 /* Only two supported levels, min & max */
 #define KGSL_CONSTRAINT_PWR_MAXLEVELS 2
@@ -108,6 +109,7 @@ struct kgsl_pwr_constraint {
  */
 struct kgsl_pwrlevel {
 	unsigned int gpu_freq;
+	unsigned int arc_level;
 	unsigned int bus_freq;
 	unsigned int bus_min;
 	unsigned int bus_max;
@@ -149,7 +151,7 @@ struct gpu_cx_ipeak_client {
  * @clock_times - Each GPU frequency's accumulated active time in us
  * @regulators - array of pointers to kgsl_regulator structs
  * @pcl - bus scale identifier
- * @gpu_cfg - CPU to GPU AHB path bus scale identifier
+ * @ddr_path - CPU-side GPU to DDR interconnect path
  * @irq_name - resource name for the IRQ
  * @clk_stats - structure of clock statistics
  * @l2pc_cpus_mask - mask to avoid L2PC on masked CPUs
@@ -194,7 +196,8 @@ struct kgsl_pwrctrl {
 	unsigned long power_flags;
 	unsigned long ctrl_flags;
 	struct kgsl_pwrlevel pwrlevels[KGSL_MAX_PWRLEVELS];
-	struct notifier_block nb;
+	struct notifier_block nb_max;
+	struct notifier_block nb_min;
 	unsigned int active_pwrlevel;
 	unsigned int previous_pwrlevel;
 	unsigned int thermal_pwrlevel;
@@ -208,14 +211,14 @@ struct kgsl_pwrctrl {
 	unsigned long interval_timeout;
 	u64 clock_times[KGSL_MAX_PWRLEVELS];
 	struct kgsl_regulator regulators[KGSL_MAX_REGULATORS];
-	uint32_t pcl;
-	uint32_t gpu_cfg;
+	struct icc_path *ddr_path;
+	u32 ddr_levels[KGSL_MAX_BUSLEVELS];
+	unsigned int ddr_level_count;
 	const char *irq_name;
 	struct kgsl_clk_stats clk_stats;
 	unsigned int l2pc_cpus_mask;
 	bool l2pc_update_queue;
-	struct pm_qos_request l2pc_cpus_qos;
-	struct pm_qos_request pm_qos_req_dma;
+	struct kgsl_cpu_qos *cpu_qos;
 	unsigned int pm_qos_active_latency;
 	unsigned int pm_qos_cpu_mask_latency;
 	unsigned int pm_qos_wakeup_latency;
@@ -225,7 +228,6 @@ struct kgsl_pwrctrl {
 	unsigned int bus_percent_ab;
 	unsigned int bus_width;
 	unsigned long bus_ab_mbytes;
-	struct device *devbw;
 	unsigned int bus_index[KGSL_MAX_PWRLEVELS];
 	uint64_t *bus_ib;
 	struct kgsl_pwr_constraint constraint;
@@ -289,6 +291,9 @@ void kgsl_pwrctrl_set_constraint(struct kgsl_device *device,
 			struct kgsl_pwr_constraint *pwrc, uint32_t id);
 void kgsl_pwrctrl_update_l2pc(struct kgsl_device *device,
 			unsigned long timeout_us);
+int kgsl_cpu_qos_init(struct kgsl_device *device);
+void kgsl_cpu_qos_close(struct kgsl_device *device);
+void kgsl_cpu_qos_vote(struct kgsl_device *device, s32 latency);
 int kgsl_pwrctrl_set_default_gpu_pwrlevel(struct kgsl_device *device);
 void kgsl_pwrctrl_disable_unused_opp(struct kgsl_device *device,
 		struct device *dev);

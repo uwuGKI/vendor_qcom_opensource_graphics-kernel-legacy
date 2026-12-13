@@ -53,8 +53,7 @@ int gmu_core_probe(struct kgsl_device *device)
 			ADRENO_GPMU) ? BIT(GMU_GPMU) : 0;
 
 	for (i = 0; i < ARRAY_SIZE(gmu_subtypes); i++) {
-		node = of_find_compatible_node(device->pdev->dev.of_node,
-				NULL, gmu_subtypes[i].compat);
+		node = of_find_compatible_node(NULL, NULL, gmu_subtypes[i].compat);
 
 		if (node != NULL) {
 			gmu_core_ops = gmu_subtypes[i].core_ops;
@@ -77,6 +76,7 @@ int gmu_core_probe(struct kgsl_device *device)
 		if (ret == 0)
 			device->gmu_core.core_ops = gmu_core_ops;
 	}
+	of_node_put(node);
 
 	return ret;
 }
@@ -87,6 +87,8 @@ void gmu_core_remove(struct kgsl_device *device)
 
 	if (gmu_core_ops && gmu_core_ops->remove)
 		gmu_core_ops->remove(device);
+	device->gmu_core.core_ops = NULL;
+	device->gmu_core.dev_ops = NULL;
 }
 
 bool gmu_core_isenabled(struct kgsl_device *device)
@@ -400,3 +402,30 @@ u64 gmu_core_dev_read_ao_counter(struct kgsl_device *device)
 
 	return 0;
 }
+
+EXPORT_SYMBOL_GPL(gmu_core_acd_set);
+EXPORT_SYMBOL_GPL(gmu_core_blkwrite);
+EXPORT_SYMBOL_GPL(gmu_core_dev_cooperative_reset);
+EXPORT_SYMBOL_GPL(gmu_core_dev_enable_lm);
+EXPORT_SYMBOL_GPL(gmu_core_dev_gx_is_on);
+EXPORT_SYMBOL_GPL(gmu_core_dev_hfi_start_msg);
+EXPORT_SYMBOL_GPL(gmu_core_dev_ifpc_show);
+EXPORT_SYMBOL_GPL(gmu_core_dev_ifpc_store);
+EXPORT_SYMBOL_GPL(gmu_core_dev_oob_clear);
+EXPORT_SYMBOL_GPL(gmu_core_dev_oob_set);
+EXPORT_SYMBOL_GPL(gmu_core_dev_prepare_stop);
+EXPORT_SYMBOL_GPL(gmu_core_dev_read_ao_counter);
+EXPORT_SYMBOL_GPL(gmu_core_dev_snapshot);
+EXPORT_SYMBOL_GPL(gmu_core_dev_wait_for_active_transition);
+EXPORT_SYMBOL_GPL(gmu_core_dev_wait_for_lowest_idle);
+EXPORT_SYMBOL_GPL(gmu_core_gpmu_isenabled);
+EXPORT_SYMBOL_GPL(gmu_core_init);
+EXPORT_SYMBOL_GPL(gmu_core_is_register_offset);
+EXPORT_SYMBOL_GPL(gmu_core_isenabled);
+EXPORT_SYMBOL_GPL(gmu_core_oob_type_str);
+EXPORT_SYMBOL_GPL(gmu_core_probe);
+EXPORT_SYMBOL_GPL(gmu_core_regread);
+EXPORT_SYMBOL_GPL(gmu_core_regrmw);
+EXPORT_SYMBOL_GPL(gmu_core_regwrite);
+EXPORT_SYMBOL_GPL(gmu_core_remove);
+EXPORT_SYMBOL_GPL(gmu_core_snapshot);

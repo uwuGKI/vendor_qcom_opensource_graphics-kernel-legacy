@@ -26,7 +26,7 @@ static int rgmu_irq_probe(struct kgsl_device *device)
 
 	ret = devm_request_irq(&rgmu->pdev->dev,
 				rgmu->oob_interrupt_num,
-				oob_irq_handler, IRQF_TRIGGER_HIGH,
+				device->gmu_core.pcc_oob_irq, IRQF_TRIGGER_HIGH,
 				"kgsl-oob", device);
 	if (ret) {
 		dev_err(&rgmu->pdev->dev,
@@ -39,7 +39,7 @@ static int rgmu_irq_probe(struct kgsl_device *device)
 
 	ret = devm_request_irq(&rgmu->pdev->dev,
 			rgmu->rgmu_interrupt_num,
-			rgmu_irq_handler, IRQF_TRIGGER_HIGH,
+			device->gmu_core.pcc_irq, IRQF_TRIGGER_HIGH,
 			"kgsl-rgmu", device);
 	if (ret)
 		dev_err(&rgmu->pdev->dev,
@@ -382,7 +382,7 @@ static int rgmu_probe(struct kgsl_device *device, struct device_node *node)
 		rgmu->idle_level = GPU_HW_ACTIVE;
 
 	set_bit(GMU_ENABLED, &device->gmu_core.flags);
-	device->gmu_core.dev_ops = &adreno_a6xx_rgmudev;
+	device->gmu_core.dev_ops = device->gmu_core.pcc_ops;
 
 	return 0;
 }

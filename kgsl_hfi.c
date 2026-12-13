@@ -254,7 +254,7 @@ static void receive_ack_cmd(struct gmu_device *gmu, void *rcvd,
 		req_hdr, ret_cmd->sent_hdr);
 
 	adreno_set_gpu_fault(ADRENO_DEVICE(hfi->kgsldev), ADRENO_GMU_FAULT);
-	adreno_dispatcher_schedule(hfi->kgsldev);
+	hfi->kgsldev->ftbl->schedule_dispatcher(hfi->kgsldev);
 }
 
 #define MSG_HDR_SET_SEQNUM(hdr, num) \
@@ -874,3 +874,5 @@ irqreturn_t hfi_irq_handler(int irq, void *data)
 
 	return IRQ_HANDLED;
 }
+
+EXPORT_SYMBOL_GPL(hfi_send_req);

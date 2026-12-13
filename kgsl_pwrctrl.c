@@ -4,8 +4,10 @@
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <linux/msm-bus.h>
-#include <linux/msm-bus-board.h>
+#include <linux/cpu.h>
+#include <linux/interconnect.h>
+#include <linux/irq.h>
+#include <linux/math64.h>
 #include <linux/msm_kgsl.h>
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
@@ -13,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/thermal.h>
 
+#include "kgsl_bus.h"
 #include "kgsl_device.h"
 #include "kgsl_pwrscale.h"
 #include "kgsl_trace.h"
@@ -28,8 +31,6 @@
 
 /* Number of jiffies for a full thermal cycle */
 #define TH_HZ			(HZ/5)
-
-#define KGSL_MAX_BUSLEVELS	20
 
 #define DEFAULT_BUS_P 25
 
@@ -58,7 +59,6 @@ static const char * const clocks[] = {
 static unsigned long ib_votes[KGSL_MAX_BUSLEVELS];
 static int last_vote_buslevel;
 static int max_vote_buslevel;
-static unsigned long last_ab;
 
 static void kgsl_pwrctrl_clk(struct kgsl_device *device, int state,
 					int requested_state);
@@ -113,25 +113,6 @@ static void _record_pwrevent(struct kgsl_device *device,
 		break;
 	}
 }
-
-#ifdef CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON
-#include <soc/qcom/devfreq_devbw.h>
-
-/**
- * kgsl_get_bw() - Return latest msm bus IB vote
- */
-static void kgsl_get_bw(unsigned long *ib, unsigned long *ab, void *data)
-{
-	struct kgsl_device *device = (struct kgsl_device *)data;
-
-	if (gmu_core_scales_bandwidth(device))
-		*ib = 0;
-	else
-		*ib = ib_votes[last_vote_buslevel];
-
-	*ab = last_ab;
-}
-#endif
 
 /**
  * _ab_buslevel_update() - Return latest msm bus AB vote
@@ -207,35 +188,34 @@ static unsigned int _adjust_pwrlevel(struct kgsl_pwrctrl *pwr, int level,
 	return level;
 }
 
-#ifdef CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON
-static void kgsl_pwrctrl_vbif_update(void)
-{
-	/* ask a governor to vote on behalf of us */
-	devfreq_vbif_update_bw();
-}
-#else
-static void kgsl_pwrctrl_vbif_update(void)
-{
-}
-#endif
-
 /**
  * kgsl_bus_scale_request() - set GPU BW vote
  * @device: Pointer to the kgsl_device struct
  * @buslevel: index of bw vector[] table
  */
 static int kgsl_bus_scale_request(struct kgsl_device *device,
-		unsigned int buslevel)
+		unsigned int buslevel, unsigned long ab)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	u32 peak, avg;
+	int icc_ret;
 	int ret = 0;
 
-	/* GMU scales BW */
-	if (gmu_core_scales_bandwidth(device))
+	if (buslevel >= pwr->ddr_level_count)
+		return -EINVAL;
+	peak = pwr->ddr_levels[buslevel];
+	avg = min_t(u64, mul_u64_u32_div(ab, SZ_1M, 1000), U32_MAX);
+
+	/* The GMU supplies the peak vote; APPS still supplies the average. */
+	if (gmu_core_scales_bandwidth(device)) {
 		ret = gmu_core_dcvs_set(device, INVALID_DCVS_IDX, buslevel);
-	else if (pwr->pcl)
-		/* Linux bus driver scales BW */
-		ret = msm_bus_scale_client_update_request(pwr->pcl, buslevel);
+		peak = 0;
+	}
+	if (!ret || !buslevel) {
+		icc_ret = kgsl_legacy_ddr_vote(pwr->ddr_path, avg, peak);
+		if (!ret)
+			ret = icc_ret;
+	}
 
 	if (ret)
 		dev_err(device->dev, "GPU BW scaling failure: %d\n", ret);
@@ -306,13 +286,25 @@ void kgsl_pwrctrl_buslevel_update(struct kgsl_device *device,
 	/* buslevel is the IB vote, update the AB */
 	_ab_buslevel_update(pwr, &ab);
 
-	last_ab = ab;
-
-	kgsl_bus_scale_request(device, buslevel);
-
-	kgsl_pwrctrl_vbif_update();
+	kgsl_bus_scale_request(device, buslevel, ab);
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_buslevel_update);
+
+static void kgsl_pwrctrl_cx_ipeak_close(struct kgsl_device *device)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	int i;
+
+	if (!IS_ERR_OR_NULL(pwr->gpu_ipeak_client[0].client))
+		cx_ipeak_victim_unregister(pwr->gpu_ipeak_client[0].client);
+	kgsl_pwr_limits_del(pwr->cx_ipeak_pwr_limit);
+	pwr->cx_ipeak_pwr_limit = NULL;
+	for (i = 0; i < ARRAY_SIZE(pwr->gpu_ipeak_client); i++) {
+		if (!IS_ERR_OR_NULL(pwr->gpu_ipeak_client[i].client))
+			cx_ipeak_unregister(pwr->gpu_ipeak_client[i].client);
+		pwr->gpu_ipeak_client[i].client = NULL;
+	}
+}
 
 #if IS_ENABLED(CONFIG_QCOM_CX_IPEAK)
 static int kgsl_pwr_cx_ipeak_freq_limit(void *ptr, unsigned int freq)
@@ -407,14 +399,14 @@ static int kgsl_pwrctrl_cx_ipeak_init(struct kgsl_device *device)
 	for_each_child_of_node(node, child) {
 		if (i >= ARRAY_SIZE(pwr->gpu_ipeak_client)) {
 			dev_err(device->dev,
-				"dt: too many CX ipeak clients defined\n",
-					i);
+				"dt: too many CX ipeak clients defined\n");
 			ret = -EINVAL;
 			of_node_put(child);
 			goto error;
 		}
 
 		cx_ipeak_client = &pwr->gpu_ipeak_client[i];
+		ret = 0;
 
 		if (!of_property_read_u32(child, "qcom,gpu-cx-ipeak-freq",
 				&cx_ipeak_client->freq)) {
@@ -448,7 +440,8 @@ static int kgsl_pwrctrl_cx_ipeak_init(struct kgsl_device *device)
 	if (IS_ERR_OR_NULL(pwr->cx_ipeak_pwr_limit)) {
 		dev_err(device->dev,
 				"Failed to get cx_ipeak power limit\n");
-		ret = -EINVAL;
+		ret = IS_ERR(pwr->cx_ipeak_pwr_limit) ?
+			PTR_ERR(pwr->cx_ipeak_pwr_limit) : -ENOMEM;
 		goto error;
 	}
 
@@ -458,12 +451,13 @@ static int kgsl_pwrctrl_cx_ipeak_init(struct kgsl_device *device)
 				kgsl_pwr_cx_ipeak_freq_limit,
 				pwr->cx_ipeak_pwr_limit);
 		if (ret) {
-			kgsl_pwr_limits_del(pwr->cx_ipeak_pwr_limit);
 			if (ret != -ENOENT) {
 				dev_err(device->dev,
 					"Failed to register GPU-CX-Ipeak victim\n");
 				goto error;
 			}
+			kgsl_pwr_limits_del(pwr->cx_ipeak_pwr_limit);
+			pwr->cx_ipeak_pwr_limit = NULL;
 		}
 	}
 
@@ -471,12 +465,7 @@ static int kgsl_pwrctrl_cx_ipeak_init(struct kgsl_device *device)
 	return 0;
 
 error:
-	for (i = 0; i < ARRAY_SIZE(pwr->gpu_ipeak_client); i++) {
-		if (!IS_ERR_OR_NULL(pwr->gpu_ipeak_client[i].client)) {
-			cx_ipeak_unregister(pwr->gpu_ipeak_client[i].client);
-			pwr->gpu_ipeak_client[i].client = NULL;
-		}
-	}
+	kgsl_pwrctrl_cx_ipeak_close(device);
 
 	of_node_put(node);
 	return ret;
@@ -758,23 +747,151 @@ EXPORT_SYMBOL(kgsl_pwrctrl_set_constraint);
  * CPUs (which are selected through dtsi) on which GPU
  * thread is running. This would help for performance.
  */
-void kgsl_pwrctrl_update_l2pc(struct kgsl_device *device,
-			unsigned long timeout_us)
+struct kgsl_cpu_qos {
+	struct kgsl_device *device;
+	struct irq_affinity_notify affinity;
+	struct delayed_work expiry;
+	struct mutex lock;
+	struct completion released;
+	s32 irq_latency;
+	bool l2pc_active;
+	struct dev_pm_qos_request requests[];
+};
+
+static void kgsl_cpu_qos_apply(struct kgsl_cpu_qos *qos, const struct cpumask *mask)
 {
+	struct kgsl_pwrctrl *pwr = &qos->device->pwrctrl;
 	int cpu;
 
-	if (device->pwrctrl.l2pc_cpus_mask == 0)
-		return;
+	for_each_possible_cpu(cpu) {
+		s32 latency = PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
 
-	cpu = get_cpu();
-	put_cpu();
-
-	if ((1 << cpu) & device->pwrctrl.l2pc_cpus_mask) {
-		pm_qos_update_request_timeout(
-				&device->pwrctrl.l2pc_cpus_qos,
-				device->pwrctrl.pm_qos_cpu_mask_latency,
-				timeout_us);
+		if (mask && cpumask_test_cpu(cpu, mask) && qos->irq_latency >= 0)
+			latency = qos->irq_latency;
+		if (qos->l2pc_active && cpu < 32 && (pwr->l2pc_cpus_mask & BIT(cpu)))
+			latency = min_t(s32, latency, pwr->pm_qos_cpu_mask_latency);
+		if (dev_pm_qos_request_active(&qos->requests[cpu]))
+			dev_pm_qos_update_request(&qos->requests[cpu], latency);
 	}
+}
+
+static void kgsl_qos_affinity_changed(struct irq_affinity_notify *notify,
+		const cpumask_t *mask)
+{
+	struct kgsl_cpu_qos *qos = container_of(notify, struct kgsl_cpu_qos, affinity);
+
+	mutex_lock(&qos->lock);
+	kgsl_cpu_qos_apply(qos, mask);
+	mutex_unlock(&qos->lock);
+}
+
+static void kgsl_qos_affinity_released(struct kref *ref)
+{
+	struct irq_affinity_notify *notify = container_of(ref, struct irq_affinity_notify, kref);
+	struct kgsl_cpu_qos *qos = container_of(notify, struct kgsl_cpu_qos, affinity);
+
+	complete(&qos->released);
+}
+
+static void kgsl_cpu_qos_expire(struct work_struct *work)
+{
+	struct kgsl_cpu_qos *qos = container_of(to_delayed_work(work),
+			struct kgsl_cpu_qos, expiry);
+
+	mutex_lock(&qos->lock);
+	if (!delayed_work_pending(&qos->expiry)) {
+		qos->l2pc_active = false;
+		kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(qos->device->pwrctrl.interrupt_num));
+	}
+	mutex_unlock(&qos->lock);
+}
+
+int kgsl_cpu_qos_init(struct kgsl_device *device)
+{
+	struct kgsl_cpu_qos *qos;
+	int cpu, ret;
+
+	qos = kzalloc(struct_size(qos, requests, nr_cpu_ids), GFP_KERNEL);
+	if (!qos)
+		return -ENOMEM;
+	qos->device = device;
+	qos->irq_latency = PM_QOS_DEFAULT_VALUE;
+	mutex_init(&qos->lock);
+	init_completion(&qos->released);
+	INIT_DELAYED_WORK(&qos->expiry, kgsl_cpu_qos_expire);
+	qos->affinity.notify = kgsl_qos_affinity_changed;
+	qos->affinity.release = kgsl_qos_affinity_released;
+
+	for_each_possible_cpu(cpu) {
+		struct device *cpu_dev = get_cpu_device(cpu);
+
+		if (!cpu_dev) {
+			ret = -ENODEV;
+			goto err;
+		}
+		ret = dev_pm_qos_add_request(cpu_dev, &qos->requests[cpu],
+				DEV_PM_QOS_RESUME_LATENCY, PM_QOS_RESUME_LATENCY_NO_CONSTRAINT);
+		if (ret < 0)
+			goto err;
+	}
+	ret = irq_set_affinity_notifier(device->pwrctrl.interrupt_num, &qos->affinity);
+	if (ret)
+		goto err;
+	device->pwrctrl.cpu_qos = qos;
+	return 0;
+err:
+	for_each_possible_cpu(cpu)
+		if (dev_pm_qos_request_active(&qos->requests[cpu]))
+			dev_pm_qos_remove_request(&qos->requests[cpu]);
+	kfree(qos);
+	return ret;
+}
+
+void kgsl_cpu_qos_close(struct kgsl_device *device)
+{
+	struct kgsl_cpu_qos *qos = device->pwrctrl.cpu_qos;
+	int cpu;
+
+	if (!qos)
+		return;
+	irq_set_affinity_notifier(device->pwrctrl.interrupt_num, NULL);
+	wait_for_completion(&qos->released);
+	cancel_delayed_work_sync(&qos->expiry);
+	for_each_possible_cpu(cpu)
+		dev_pm_qos_remove_request(&qos->requests[cpu]);
+	device->pwrctrl.cpu_qos = NULL;
+	kfree(qos);
+}
+
+void kgsl_cpu_qos_vote(struct kgsl_device *device, s32 latency)
+{
+	struct kgsl_cpu_qos *qos = device->pwrctrl.cpu_qos;
+
+	if (!qos)
+		return;
+	mutex_lock(&qos->lock);
+	qos->irq_latency = latency;
+	if (latency == PM_QOS_DEFAULT_VALUE) {
+		cancel_delayed_work(&qos->expiry);
+		qos->l2pc_active = false;
+	}
+	kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(device->pwrctrl.interrupt_num));
+	mutex_unlock(&qos->lock);
+}
+EXPORT_SYMBOL(kgsl_cpu_qos_vote);
+
+void kgsl_pwrctrl_update_l2pc(struct kgsl_device *device, unsigned long timeout_us)
+{
+	struct kgsl_cpu_qos *qos = device->pwrctrl.cpu_qos;
+	int cpu = raw_smp_processor_id();
+
+	if (!qos || cpu >= 32 || !(device->pwrctrl.l2pc_cpus_mask & BIT(cpu)))
+		return;
+	mutex_lock(&qos->lock);
+	qos->l2pc_active = true;
+	mod_delayed_work(system_wq, &qos->expiry, usecs_to_jiffies(timeout_us));
+	kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(device->pwrctrl.interrupt_num));
+	mutex_unlock(&qos->lock);
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_update_l2pc);
 
@@ -1660,31 +1777,128 @@ static struct sysfs_link link_names[] = {
 	{ "temp", "gpu_tmu",},
 };
 
+struct kgsl_sysfs_file {
+	struct kobj_attribute attr;
+	struct kobject *target;
+	struct kernfs_node *entry;
+	struct list_head node;
+};
+
+static ssize_t kgsl_gpu_sysfs_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	struct kgsl_sysfs_file *file = container_of(attr,
+			struct kgsl_sysfs_file, attr);
+	const struct sysfs_ops *ops = get_ktype(file->target)->sysfs_ops;
+
+	return ops && ops->show ?
+		ops->show(file->target, file->entry->priv, buf) : -EIO;
+}
+
+static ssize_t kgsl_gpu_sysfs_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	struct kgsl_sysfs_file *file = container_of(attr,
+			struct kgsl_sysfs_file, attr);
+	const struct sysfs_ops *ops = get_ktype(file->target)->sysfs_ops;
+
+	return ops && ops->store ?
+		ops->store(file->target, file->entry->priv, buf, count) : -EIO;
+}
+
+/*
+ * Only forward the static KGSL/devfreq attributes used below and by pwrscale.
+ * Their owners must remove these aliases before removing the target group or
+ * stopping the target device. A kernfs ref alone does not pin active callbacks.
+ */
+int kgsl_gpu_sysfs_add_file(struct kgsl_device *device, struct kobject *src,
+		const char *src_name, const char *dst_name)
+{
+	struct kgsl_sysfs_file *file;
+	int ret;
+
+	file = kzalloc(sizeof(*file), GFP_KERNEL);
+	if (!file)
+		return -ENOMEM;
+	file->target = kobject_get(src);
+	file->entry = sysfs_get_dirent(src->sd, src_name);
+	if (!file->entry) {
+		ret = -ENOENT;
+		goto free_file;
+	}
+	if (kernfs_type(file->entry) != KERNFS_FILE) {
+		ret = -EINVAL;
+		goto put_entry;
+	}
+	sysfs_attr_init(&file->attr.attr);
+	file->attr.attr.name = dst_name;
+	file->attr.attr.mode = file->entry->mode & 0666;
+	file->attr.show = kgsl_gpu_sysfs_show;
+	file->attr.store = kgsl_gpu_sysfs_store;
+	ret = sysfs_create_file(device->gpu_sysfs_kobj, &file->attr.attr);
+	if (ret)
+		goto put_entry;
+	list_add_tail(&file->node, &device->gpu_sysfs_files);
+	return 0;
+put_entry:
+	kernfs_put(file->entry);
+free_file:
+	kobject_put(file->target);
+	kfree(file);
+	return ret;
+}
+
+void kgsl_gpu_sysfs_remove_files(struct kgsl_device *device, struct kobject *src)
+{
+	struct kgsl_sysfs_file *file, *next;
+
+	list_for_each_entry_safe(file, next, &device->gpu_sysfs_files, node) {
+		if (src && file->target != src)
+			continue;
+		sysfs_remove_file(device->gpu_sysfs_kobj, &file->attr.attr);
+		list_del(&file->node);
+		kernfs_put(file->entry);
+		kobject_put(file->target);
+		kfree(file);
+	}
+}
+
 int kgsl_pwrctrl_init_sysfs(struct kgsl_device *device)
 {
 	int i, ret;
 
+	INIT_LIST_HEAD(&device->gpu_sysfs_files);
 	ret = sysfs_create_files(&device->dev->kobj, pwrctrl_attr_list);
 	if (ret)
 		return ret;
 
 	device->gpu_sysfs_kobj = kobject_create_and_add("gpu", kernel_kobj);
-	if (IS_ERR_OR_NULL(device->gpu_sysfs_kobj))
-		return (device->gpu_sysfs_kobj == NULL) ?
-		-ENOMEM : PTR_ERR(device->gpu_sysfs_kobj);
+	if (!device->gpu_sysfs_kobj) {
+		sysfs_remove_files(&device->dev->kobj, pwrctrl_attr_list);
+		return -ENOMEM;
+	}
 
-	for (i = 0; i < ARRAY_SIZE(link_names); i++)
-		kgsl_gpu_sysfs_add_link(device->gpu_sysfs_kobj,
+	for (i = 0; i < ARRAY_SIZE(link_names); i++) {
+		ret = kgsl_gpu_sysfs_add_file(device,
 			&device->dev->kobj, link_names[i].src,
 			link_names[i].dst);
+		if (ret) {
+			kgsl_pwrctrl_uninit_sysfs(device);
+			return ret;
+		}
+	}
 
 	return 0;
 }
 
 void kgsl_pwrctrl_uninit_sysfs(struct kgsl_device *device)
 {
+	kgsl_gpu_sysfs_remove_files(device, NULL);
+	kobject_put(device->gpu_sysfs_kobj);
+	device->gpu_sysfs_kobj = NULL;
 	sysfs_remove_files(&device->dev->kobj, pwrctrl_attr_list);
 }
+EXPORT_SYMBOL_GPL(kgsl_pwrctrl_uninit_sysfs);
 
 /*
  * Track the amount of time the gpu is on vs the total system time.
@@ -1800,28 +2014,6 @@ static void kgsl_pwrctrl_clk(struct kgsl_device *device, int state,
 	}
 }
 
-#ifdef CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON
-static void kgsl_pwrctrl_suspend_devbw(struct kgsl_pwrctrl *pwr)
-{
-	if (pwr->devbw)
-		devfreq_suspend_devbw(pwr->devbw);
-}
-
-static void kgsl_pwrctrl_resume_devbw(struct kgsl_pwrctrl *pwr)
-{
-	if (pwr->devbw)
-		devfreq_resume_devbw(pwr->devbw);
-}
-#else
-static void kgsl_pwrctrl_suspend_devbw(struct kgsl_pwrctrl *pwr)
-{
-}
-
-static void kgsl_pwrctrl_resume_devbw(struct kgsl_pwrctrl *pwr)
-{
-}
-#endif
-
 static void kgsl_pwrctrl_axi(struct kgsl_device *device, int state)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
@@ -1835,7 +2027,6 @@ static void kgsl_pwrctrl_axi(struct kgsl_device *device, int state)
 			trace_kgsl_bus(device, state);
 			kgsl_pwrctrl_buslevel_update(device, false);
 
-			kgsl_pwrctrl_suspend_devbw(pwr);
 		}
 	} else if (state == KGSL_PWRFLAGS_ON) {
 		if (!test_and_set_bit(KGSL_PWRFLAGS_AXI_ON,
@@ -1843,7 +2034,6 @@ static void kgsl_pwrctrl_axi(struct kgsl_device *device, int state)
 			trace_kgsl_bus(device, state);
 			kgsl_pwrctrl_buslevel_update(device, true);
 
-			kgsl_pwrctrl_resume_devbw(pwr);
 		}
 	}
 }
@@ -1982,6 +2172,8 @@ static void kgsl_thermal_timer(struct timer_list *t)
 	struct kgsl_device *device = container_of(pwr,
 					struct kgsl_device, pwrctrl);
 
+	if (READ_ONCE(pwr->thermal_cycle) != CYCLE_ACTIVE)
+		return;
 	/* Keep the timer running consistently despite processing time */
 	if (device->pwrctrl.thermal_highlow) {
 		mod_timer(&device->pwrctrl.thermal_timer,
@@ -1998,16 +2190,6 @@ static void kgsl_thermal_timer(struct timer_list *t)
 	kgsl_schedule_work(&device->pwrctrl.thermal_cycle_ws);
 }
 
-#ifdef CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON
-static void kgsl_pwrctrl_vbif_init(struct kgsl_device *device)
-{
-	devfreq_vbif_register_callback(kgsl_get_bw, device);
-}
-#else
-static void kgsl_pwrctrl_vbif_init(struct kgsl_device *device)
-{
-}
-#endif
 
 static int _get_regulator(struct kgsl_device *device,
 		struct kgsl_regulator *regulator, const char *str)
@@ -2170,20 +2352,11 @@ static int kgsl_pwrctrl_clk_set_rate(struct clk *grp_clk, unsigned int freq,
 	return ret;
 }
 
-static inline void _close_pcl(struct kgsl_pwrctrl *pwr)
+static void kgsl_close_ddr_path(struct kgsl_pwrctrl *pwr)
 {
-	if (pwr->pcl)
-		msm_bus_scale_unregister_client(pwr->pcl);
-
-	pwr->pcl = 0;
-}
-
-static void _close_gpu_cfg(struct kgsl_pwrctrl *pwr)
-{
-	if (pwr->gpu_cfg)
-		msm_bus_scale_unregister_client(pwr->gpu_cfg);
-
-	pwr->gpu_cfg = 0;
+	if (!IS_ERR_OR_NULL(pwr->ddr_path))
+		icc_put(pwr->ddr_path);
+	pwr->ddr_path = NULL;
 }
 
 static inline void _close_regulators(struct kgsl_pwrctrl *pwr)
@@ -2243,31 +2416,28 @@ void kgsl_pwrctrl_disable_unused_opp(struct kgsl_device *device,
 	}
 }
 
-static bool pwrlevel_uses_ib(struct msm_bus_scale_pdata *bus_scale_table,
-				struct msm_bus_vectors *vector,
-				struct kgsl_pwrctrl *pwr, int m)
-{
-	if (bus_scale_table->usecase[pwr->pwrlevels[m].bus_freq].vectors[0].ib
-		 == vector->ib)
-		return true;
-	else
-		return false;
-}
-
 int kgsl_pwrctrl_init(struct kgsl_device *device)
 {
 	int i, k, m, n = 0, result, freq;
 	struct platform_device *pdev = device->pdev;
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct device_node *node = pdev->dev.of_node;
 	struct device_node *gpu_cfg_node;
-	struct msm_bus_scale_pdata *bus_scale_table;
-	struct msm_bus_scale_pdata *gpu_cfg_table;
-	struct device_node *gpubw_dev_node = NULL;
-	struct platform_device *p2dev;
 
-	bus_scale_table = kgsl_get_bus_scale_table(device);
-	if (bus_scale_table == NULL)
-		return -EINVAL;
+	/* The SDM845 5.15 binding supplies ICC, not legacy devbw/cfg clients. */
+	gpu_cfg_node = of_get_child_by_name(node, "qcom,cpu-to-gpu-cfg-path");
+	if (gpu_cfg_node) {
+		of_node_put(gpu_cfg_node);
+		return dev_err_probe(&pdev->dev, -EOPNOTSUPP, "Legacy GPU cfg binding\n");
+	}
+	if (of_find_property(node, "qcom,gpubw-dev", NULL))
+		return dev_err_probe(&pdev->dev, -EOPNOTSUPP, "Legacy GPU devbw binding\n");
+
+	result = kgsl_legacy_ddr_levels(node, pwr->ddr_levels,
+			ARRAY_SIZE(pwr->ddr_levels));
+	if (result < 0)
+		return result;
+	pwr->ddr_level_count = result;
 
 	result = _get_clocks(device);
 	if (result)
@@ -2284,6 +2454,17 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		dev_err(device->dev, "No power levels are defined\n");
 		result = -EINVAL;
 		goto error_cleanup_clks;
+	}
+	for (i = 0; i < pwr->num_pwrlevels; i++) {
+		struct kgsl_pwrlevel *level = &pwr->pwrlevels[i];
+
+		if (level->bus_freq >= pwr->ddr_level_count ||
+				level->bus_min > level->bus_max ||
+				level->bus_max >= pwr->ddr_level_count) {
+			dev_err(&pdev->dev, "Invalid DDR indices for GPU level %d\n", i);
+			result = -EINVAL;
+			goto error_cleanup_clks;
+		}
 	}
 
 	/* Initialize the user and thermal clock constraints */
@@ -2331,95 +2512,43 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 
 	pm_runtime_enable(&pdev->dev);
 
-	gpu_cfg_node =
-		of_find_node_by_name(device->pdev->dev.of_node,
-			"qcom,cpu-to-gpu-cfg-path");
-	if (gpu_cfg_node) {
-		gpu_cfg_table =
-			msm_bus_pdata_from_node(device->pdev, gpu_cfg_node);
-		if (gpu_cfg_table)
-			pwr->gpu_cfg =
-				msm_bus_scale_register_client(gpu_cfg_table);
-
-		if (!pwr->gpu_cfg) {
-			result = -EINVAL;
-			goto error_disable_pm;
-		}
+	pwr->ddr_path = kgsl_legacy_ddr_path_get(&pdev->dev);
+	if (IS_ERR(pwr->ddr_path)) {
+		result = PTR_ERR(pwr->ddr_path);
+		pwr->ddr_path = NULL;
+		goto error_disable_pm;
 	}
 
-
-	/* Check if gpu bandwidth vote device is defined in dts */
-	if (pwr->bus_control)
-		/* Check if gpu bandwidth vote device is defined in dts */
-		gpubw_dev_node = of_parse_phandle(pdev->dev.of_node,
-					"qcom,gpubw-dev", 0);
-
-	/*
-	 * Governor support enables the gpu bus scaling via governor
-	 * and hence no need to register for bus scaling client
-	 * if gpubw-dev is defined.
-	 */
-	if (gpubw_dev_node) {
-		p2dev = of_find_device_by_node(gpubw_dev_node);
-		if (p2dev)
-			pwr->devbw = &p2dev->dev;
-	} else {
-		/*
-		 * Register for gpu bus scaling if governor support
-		 * is not enabled and gpu bus voting is to be done
-		 * from the driver.
-		 */
-		pwr->pcl = msm_bus_scale_register_client(bus_scale_table);
-		if (pwr->pcl == 0) {
-			result = -EINVAL;
-			goto error_cleanup_gpu_cfg;
-		}
-	}
-
-	pwr->bus_ib = kzalloc(bus_scale_table->num_usecases *
-		sizeof(*pwr->bus_ib), GFP_KERNEL);
+	pwr->bus_ib = kcalloc(pwr->ddr_level_count, sizeof(*pwr->bus_ib),
+			GFP_KERNEL);
 	if (pwr->bus_ib == NULL) {
 		result = -ENOMEM;
-		goto error_cleanup_pcl;
+		goto error_cleanup_icc;
 	}
 
 	/*
 	 * Pull the BW vote out of the bus table.  They will be used to
 	 * calculate the ratio between the votes.
 	 */
-	for (i = 0; i < bus_scale_table->num_usecases; i++) {
-		struct msm_bus_paths *usecase =
-				&bus_scale_table->usecase[i];
-		struct msm_bus_vectors *vector = &usecase->vectors[0];
+	memset(ib_votes, 0, sizeof(ib_votes));
+	max_vote_buslevel = 0;
+	for (i = 1; i < pwr->ddr_level_count; i++) {
+		u64 ib = (u64)pwr->ddr_levels[i] * 1000;
 
-		if (vector->dst == MSM_BUS_SLAVE_EBI_CH0 &&
-				vector->ib != 0) {
+		if (!ib)
+			continue;
+		ib_votes[i] = DIV_ROUND_UP_ULL(ib, SZ_1M) - 1;
+		if (ib_votes[i] > ib_votes[max_vote_buslevel])
+			max_vote_buslevel = i;
 
-			if (i < KGSL_MAX_BUSLEVELS) {
-				/* Convert bytes to Mbytes. */
-				ib_votes[i] =
-					DIV_ROUND_UP_ULL(vector->ib, 1048576)
-					- 1;
-				if (ib_votes[i] > ib_votes[max_vote_buslevel])
-					max_vote_buslevel = i;
-			}
-
-			/* check for duplicate values */
-			for (k = 0; k < n; k++)
-				if (vector->ib == pwr->bus_ib[k])
-					break;
-
-			/* if this is a new ib value, save it */
-			if (k == n) {
-				pwr->bus_ib[k] = vector->ib;
-				n++;
-				/* find which pwrlevels use this ib */
-				for (m = 0; m < pwr->num_pwrlevels - 1; m++) {
-					if (pwrlevel_uses_ib(bus_scale_table,
-						vector, pwr, m))
-						pwr->bus_index[m] = k;
-				}
-			}
+		for (k = 0; k < n && pwr->bus_ib[k] != ib; k++)
+			;
+		if (k == n)
+			pwr->bus_ib[n++] = ib;
+		for (m = 0; m < pwr->num_pwrlevels - 1; m++) {
+			if (pwr->ddr_levels[pwr->pwrlevels[m].bus_freq] ==
+					pwr->ddr_levels[i])
+				pwr->bus_index[m] = k;
 		}
 	}
 
@@ -2433,26 +2562,33 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	pwr->cooling_pwr_limit = kgsl_pwr_limits_add(KGSL_DEVICE_3D0);
 	if (IS_ERR_OR_NULL(pwr->cooling_pwr_limit)) {
 		dev_err(device->dev, "Failed to add cooling power limit\n");
-		result = -EINVAL;
+		result = IS_ERR(pwr->cooling_pwr_limit) ?
+			PTR_ERR(pwr->cooling_pwr_limit) : -ENOMEM;
 		pwr->cooling_pwr_limit = NULL;
-		goto error_cleanup_bus_ib;
+		goto error_cleanup_ipeak;
 	}
 
 	INIT_WORK(&pwr->thermal_cycle_ws, kgsl_thermal_cycle);
 	timer_setup(&pwr->thermal_timer, kgsl_thermal_timer, 0);
 
 	pwr->sysfs_pwr_limit = kgsl_pwr_limits_add(KGSL_DEVICE_3D0);
-
-	kgsl_pwrctrl_vbif_init(device);
+	if (IS_ERR_OR_NULL(pwr->sysfs_pwr_limit)) {
+		result = pwr->sysfs_pwr_limit ? PTR_ERR(pwr->sysfs_pwr_limit) : -ENOMEM;
+		pwr->sysfs_pwr_limit = NULL;
+		kgsl_pwr_limits_del(pwr->cooling_pwr_limit);
+		pwr->cooling_pwr_limit = NULL;
+		goto error_cleanup_ipeak;
+	}
 
 	return result;
 
+error_cleanup_ipeak:
+	kgsl_pwrctrl_cx_ipeak_close(device);
 error_cleanup_bus_ib:
 	kfree(pwr->bus_ib);
-error_cleanup_pcl:
-	_close_pcl(pwr);
-error_cleanup_gpu_cfg:
-	_close_gpu_cfg(pwr);
+	pwr->bus_ib = NULL;
+error_cleanup_icc:
+	kgsl_close_ddr_path(pwr);
 error_disable_pm:
 	pm_runtime_disable(&pdev->dev);
 error_cleanup_regulators:
@@ -2465,20 +2601,14 @@ error_cleanup_clks:
 void kgsl_pwrctrl_close(struct kgsl_device *device)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int i;
 
-	kgsl_pwr_limits_del(pwr->cx_ipeak_pwr_limit);
-	pwr->cx_ipeak_pwr_limit = NULL;
+	mutex_lock(&device->mutex);
+	WRITE_ONCE(pwr->thermal_cycle, CYCLE_DISABLE);
+	mutex_unlock(&device->mutex);
+	del_timer_sync(&pwr->thermal_timer);
+	cancel_work_sync(&pwr->thermal_cycle_ws);
 
-	if (!IS_ERR_OR_NULL(pwr->gpu_ipeak_client[0].client))
-		cx_ipeak_victim_unregister(pwr->gpu_ipeak_client[0].client);
-
-	for (i = 0; i < ARRAY_SIZE(pwr->gpu_ipeak_client); i++) {
-		if (!IS_ERR_OR_NULL(pwr->gpu_ipeak_client[i].client)) {
-			cx_ipeak_unregister(pwr->gpu_ipeak_client[i].client);
-			pwr->gpu_ipeak_client[i].client = NULL;
-		}
-	}
+	kgsl_pwrctrl_cx_ipeak_close(device);
 
 	pwr->power_flags = 0;
 
@@ -2492,10 +2622,9 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 	pwr->cooling_pwr_limit = NULL;
 
 	kfree(pwr->bus_ib);
+	pwr->bus_ib = NULL;
 
-	_close_pcl(pwr);
-
-	_close_gpu_cfg(pwr);
+	kgsl_close_ddr_path(pwr);
 
 	pm_runtime_disable(&device->pdev->dev);
 
@@ -2927,12 +3056,7 @@ _slumber(struct kgsl_device *device)
 		kgsl_pwrscale_sleep(device);
 		trace_gpu_frequency(0, 0);
 		kgsl_pwrctrl_set_state(device, KGSL_STATE_SLUMBER);
-		pm_qos_update_request(&device->pwrctrl.pm_qos_req_dma,
-						PM_QOS_DEFAULT_VALUE);
-		if (device->pwrctrl.l2pc_cpus_mask)
-			pm_qos_update_request(
-					&device->pwrctrl.l2pc_cpus_qos,
-					PM_QOS_DEFAULT_VALUE);
+		kgsl_cpu_qos_vote(device, PM_QOS_DEFAULT_VALUE);
 		break;
 	case KGSL_STATE_SUSPEND:
 		complete_all(&device->hwaccess_gate);

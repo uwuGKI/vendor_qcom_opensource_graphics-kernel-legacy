@@ -102,7 +102,7 @@ enum gmu_context_index {
  * struct gmu_memdesc - Gmu shared memory object descriptor
  * @hostptr: Kernel virtual address
  * @gmuaddr: GPU virtual address
- * @physaddr: Physical address of the memory object
+ * @dma_addr: DMA allocation handle, not a physical address
  * @size: Size of the memory object
  * @mem_type: memory type for this memory
  * @ctx_idx: GMU IOMMU context idx
@@ -110,7 +110,7 @@ enum gmu_context_index {
 struct gmu_memdesc {
 	void *hostptr;
 	uint64_t gmuaddr;
-	phys_addr_t physaddr;
+	dma_addr_t dma_addr;
 	uint64_t size;
 	enum gmu_mem_type mem_type;
 	enum gmu_context_index ctx_idx;
@@ -193,15 +193,15 @@ struct gmu_device {
 	unsigned int gpu_freqs[MAX_GX_LEVELS];
 	unsigned int num_gpupwrlevels;
 	unsigned int num_bwlevels;
-	unsigned int num_cnocbwlevels;
+	u32 ddr_levels[MAX_GX_LEVELS];
 	struct rpmh_votes_t rpmh_votes;
 	struct regulator *cx_gdsc;
 	struct regulator *gx_gdsc;
 	struct clk *clks[MAX_GMU_CLKS];
 	enum gmu_load_mode load_mode;
 	unsigned int wakeup_pwrlevel;
-	unsigned int pcl;
-	unsigned int ccl;
+	struct icc_path *boot_ddr_path;
+	struct iommu_domain *domain;
 	unsigned int idle_level;
 	unsigned int fault_count;
 	struct kgsl_mailbox mailbox;

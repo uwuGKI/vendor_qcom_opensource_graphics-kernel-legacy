@@ -171,6 +171,11 @@ struct gmu_core_device {
 	void __iomem *reg_virt;
 	struct gmu_core_ops *core_ops;
 	struct gmu_dev_ops *dev_ops;
+	struct gmu_dev_ops *cm3_ops;
+	struct gmu_dev_ops *pcc_ops;
+	irq_handler_t pcc_irq;
+	irq_handler_t pcc_oob_irq;
+	void (*send_nmi)(struct kgsl_device *device);
 	unsigned long flags;
 	enum gmu_coretype type;
 };
