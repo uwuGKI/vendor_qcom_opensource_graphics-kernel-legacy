@@ -6,7 +6,7 @@
 #include <linux/firmware.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
-#include <soc/qcom/subsystem_restart.h>
+#include <soc/qcom/of_common.h>
 #include <linux/clk/qcom.h>
 
 #include "adreno.h"
@@ -150,6 +150,20 @@ static void _update_always_on_regs(struct adreno_device *adreno_dev)
 		A6XX_CP_ALWAYS_ON_COUNTER_HI;
 }
 
+static int adreno_ddr_highest_bank_bit(void)
+{
+	struct device_node *node;
+	u32 value;
+	int ret;
+
+	node = of_find_node_by_path("/memory");
+	if (!node)
+		return -ENOENT;
+	ret = of_property_read_u32(node, "ddr_device_hbb_ch0_rank0", &value);
+	of_node_put(node);
+	return ret ? ret : value;
+}
+
 static void a6xx_init(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -176,7 +190,7 @@ static void a6xx_init(struct adreno_device *adreno_dev)
 		 * FDT, in case FDT returns error fallback to value in GPU
 		 * DT node.
 		 */
-		int hbb = of_fdt_get_ddrhbb(0, 0);
+		int hbb = adreno_ddr_highest_bank_bit();
 
 		if (hbb > 0)
 			adreno_dev->highest_bank_bit = hbb;
@@ -659,22 +673,7 @@ static void a6xx_start(struct adreno_device *adreno_dev)
 static int a6xx_zap_load(struct adreno_device *adreno_dev)
 {
 	const struct adreno_a6xx_core *a6xx_core = to_a6xx_core(adreno_dev);
-	void *zap;
-	int ret = 0;
-
-	/* Load the zap shader firmware through PIL if its available */
-	if (a6xx_core->zap_name && !adreno_dev->zap_loaded) {
-		zap = subsystem_get(a6xx_core->zap_name);
-
-		/* Return error if the zap shader cannot be loaded */
-		if (IS_ERR_OR_NULL(zap)) {
-			ret = (zap == NULL) ? -ENODEV : PTR_ERR(zap);
-			zap = NULL;
-		} else
-			adreno_dev->zap_loaded = 1;
-	}
-
-	return ret;
+	return adreno_legacy_zap_load(adreno_dev, a6xx_core->zap_name);
 }
 
 
@@ -2724,16 +2723,16 @@ static void a6xx_clk_set_options(struct adreno_device *adreno_dev,
 	/* Handle clock settings for GFX PSCBCs */
 	if (on) {
 		if (!strcmp(name, "mem_iface_clk")) {
-			clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
-			clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
 		} else if (!strcmp(name, "core_clk")) {
-			clk_set_flags(clk, CLKFLAG_RETAIN_PERIPH);
-			clk_set_flags(clk, CLKFLAG_RETAIN_MEM);
+			qcom_clk_set_flags(clk, CLKFLAG_RETAIN_PERIPH);
+			qcom_clk_set_flags(clk, CLKFLAG_RETAIN_MEM);
 		}
 	} else {
 		if (!strcmp(name, "core_clk")) {
-			clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
-			clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
 		}
 	}
 }

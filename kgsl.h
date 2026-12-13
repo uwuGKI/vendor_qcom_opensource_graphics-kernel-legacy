@@ -7,6 +7,7 @@
 #define __KGSL_H
 
 #include <linux/cdev.h>
+#include <linux/interrupt.h>
 #include <linux/kthread.h>
 #include <linux/mm.h>
 #include <linux/uaccess.h>
@@ -222,6 +223,8 @@ struct kgsl_memdesc {
 	unsigned int hostptr_count;
 	uint64_t gpuaddr;
 	phys_addr_t physaddr;
+	dma_addr_t dma_handle;
+	void *secure_dma_cookie;
 	uint64_t size;
 	unsigned int priv;
 	struct sg_table *sgt;
@@ -632,21 +635,10 @@ static inline void __user *to_user_ptr(uint64_t address)
 	return (void __user *)(uintptr_t)address;
 }
 
-static inline void kgsl_gpu_sysfs_add_link(struct kobject *dst,
-			struct kobject *src, const char *src_name,
-			const char *dst_name)
-{
-	struct kernfs_node *old;
-
-	if (dst == NULL || src == NULL)
-		return;
-
-	old = sysfs_get_dirent(src->sd, src_name);
-	if (IS_ERR_OR_NULL(old))
-		return;
-
-	kernfs_create_link(dst->sd, dst_name, old);
-}
+int kgsl_gpu_sysfs_add_file(struct kgsl_device *device, struct kobject *src,
+		const char *src_name, const char *dst_name);
+void kgsl_gpu_sysfs_remove_files(struct kgsl_device *device,
+		struct kobject *src);
 
 static inline bool kgsl_is_compat_task(void)
 {

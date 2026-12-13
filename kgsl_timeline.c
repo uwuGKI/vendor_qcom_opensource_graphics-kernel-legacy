@@ -564,3 +564,5 @@ long kgsl_ioctl_timeline_destroy(struct kgsl_device_private *dev_priv,
 
 	return timeline ? 0 : -ENODEV;
 }
+
+EXPORT_SYMBOL_GPL(kgsl_timeline_signal);

@@ -740,7 +740,8 @@ static void _preemption_close(struct adreno_device *adreno_dev)
 	struct adreno_ringbuffer *rb;
 	unsigned int i;
 
-	del_timer(&preempt->timer);
+	del_timer_sync(&preempt->timer);
+	cancel_work_sync(&preempt->work);
 	kgsl_free_global(device, &preempt->scratch);
 	a6xx_preemption_iommu_close(adreno_dev);
 

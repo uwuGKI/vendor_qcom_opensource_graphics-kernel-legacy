@@ -1458,3 +1458,6 @@ int kgsl_drawobjs_cache_init(void)
 
 	return 0;
 }
+
+EXPORT_SYMBOL_GPL(kgsl_drawobj_destroy_object);
+EXPORT_SYMBOL_GPL(kgsl_dump_syncpoints);

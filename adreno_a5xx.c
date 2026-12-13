@@ -8,8 +8,7 @@
 #include <linux/firmware.h>
 #include <linux/of.h>
 #include <linux/slab.h>
-#include <soc/qcom/scm.h>
-#include <soc/qcom/subsystem_restart.h>
+#include <linux/qcom_scm.h>
 
 #include "adreno.h"
 #include "adreno_a5xx.h"
@@ -1272,16 +1271,16 @@ static void a5xx_clk_set_options(struct adreno_device *adreno_dev,
 	/* Handle clock settings for GFX PSCBCs */
 	if (on) {
 		if (!strcmp(name, "mem_iface_clk")) {
-			clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
-			clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
 		} else if (!strcmp(name, "core_clk")) {
-			clk_set_flags(clk, CLKFLAG_RETAIN_PERIPH);
-			clk_set_flags(clk, CLKFLAG_RETAIN_MEM);
+			qcom_clk_set_flags(clk, CLKFLAG_RETAIN_PERIPH);
+			qcom_clk_set_flags(clk, CLKFLAG_RETAIN_MEM);
 		}
 	} else {
 		if (!strcmp(name, "core_clk")) {
-			clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
-			clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_PERIPH);
+			qcom_clk_set_flags(clk, CLKFLAG_NORETAIN_MEM);
 		}
 	}
 }
@@ -1786,7 +1785,6 @@ static int a5xx_gpmu_init(struct adreno_device *adreno_dev)
  */
 static int a5xx_microcode_load(struct adreno_device *adreno_dev)
 {
-	void *ptr;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_firmware *pm4_fw = ADRENO_FW(adreno_dev, ADRENO_FW_PM4);
 	struct adreno_firmware *pfp_fw = ADRENO_FW(adreno_dev, ADRENO_FW_PFP);
@@ -1820,13 +1818,8 @@ static int a5xx_microcode_load(struct adreno_device *adreno_dev)
 	if (adreno_dev->zap_loaded && !(ADRENO_FEATURE(adreno_dev,
 		ADRENO_CPZ_RETENTION))) {
 		int ret;
-		struct scm_desc desc = {0};
 
-		desc.args[0] = 0;
-		desc.args[1] = 13;
-		desc.arginfo = SCM_ARGS(2);
-
-		ret = scm_call2(SCM_SIP_FNID(SCM_SVC_BOOT, 0xA), &desc);
+		ret = qcom_scm_set_remote_state(0, 13);
 		if (ret) {
 			dev_err(device->dev,
 				"SCM resume call failed with error %d\n", ret);
@@ -1835,17 +1828,7 @@ static int a5xx_microcode_load(struct adreno_device *adreno_dev)
 
 	}
 
-	/* Load the zap shader firmware through PIL if its available */
-	if (a5xx_core->zap_name && !adreno_dev->zap_loaded) {
-		ptr = subsystem_get(a5xx_core->zap_name);
-
-		/* Return error if the zap shader cannot be loaded */
-		if (IS_ERR_OR_NULL(ptr))
-			return (ptr == NULL) ? -ENODEV : PTR_ERR(ptr);
-		adreno_dev->zap_loaded = 1;
-	}
-
-	return 0;
+	return adreno_legacy_zap_load(adreno_dev, a5xx_core->zap_name);
 }
 
 static int _me_init_ucode_workarounds(struct adreno_device *adreno_dev)

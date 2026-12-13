@@ -185,3 +185,6 @@ long kgsl_ioctl(struct file *filep, unsigned int cmd, unsigned long arg)
 
 	return ret;
 }
+
+EXPORT_SYMBOL_GPL(kgsl_ioctl_copy_in);
+EXPORT_SYMBOL_GPL(kgsl_ioctl_copy_out);

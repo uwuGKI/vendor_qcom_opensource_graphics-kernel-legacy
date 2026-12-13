@@ -53,7 +53,10 @@ struct adreno_dispatcher_drawqueue {
  * @idle_gate: Gate to wait on for dispatcher to idle
  */
 struct adreno_dispatcher {
+	bool closing;
+	spinlock_t work_lock;
 	struct mutex mutex;
+	struct task_struct *mutex_owner;
 	unsigned long priv;
 	struct timer_list timer;
 	struct timer_list fault_timer;
@@ -82,6 +85,7 @@ void adreno_dispatcher_halt(struct kgsl_device *device);
 void adreno_dispatcher_unhalt(struct kgsl_device *device);
 int adreno_dispatcher_init(struct adreno_device *adreno_dev);
 void adreno_dispatcher_close(struct adreno_device *adreno_dev);
+void adreno_dispatcher_quiesce(struct adreno_device *adreno_dev);
 int adreno_dispatcher_idle(struct adreno_device *adreno_dev);
 void adreno_dispatcher_irq_fault(struct adreno_device *adreno_dev);
 void adreno_dispatcher_stop(struct adreno_device *adreno_dev);

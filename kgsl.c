@@ -11,9 +11,9 @@
 #include <linux/fdtable.h>
 #include <linux/io.h>
 #include <linux/ion.h>
+#include <soc/qcom/of_common.h>
 #include <linux/mman.h>
 #include <linux/module.h>
-#include <linux/msm-bus.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/pm_runtime.h>
@@ -54,6 +54,9 @@ EXPORT_SYMBOL(kgsl_mmu_sync);
 /* List of dmabufs mapped */
 static LIST_HEAD(kgsl_dmabuf_list);
 static DEFINE_SPINLOCK(kgsl_dmabuf_lock);
+static bool kgsl_chrdev_registered;
+static bool kgsl_cdev_added;
+static bool kgsl_virtdev_registered;
 
 struct dmabuf_list_entry {
 	struct page *firstpage;
@@ -357,6 +360,11 @@ static void kgsl_destroy_anon(struct kgsl_memdesc *memdesc)
 static void mem_entry_destroy(struct kgsl_mem_entry *entry)
 {
 	unsigned int memtype;
+	struct kgsl_process_private *process = entry->priv;
+
+	/* Detach drops the entry's reference before its memory is freed. */
+	if (process)
+		kgsl_process_private_get(process);
 
 	/* pull out the memtype before the flags get cleared */
 	memtype = kgsl_memdesc_usermem_type(&entry->memdesc);
@@ -375,6 +383,7 @@ static void mem_entry_destroy(struct kgsl_mem_entry *entry)
 	kgsl_sharedmem_free(&entry->memdesc);
 
 	kfree(entry);
+	kgsl_process_private_put(process);
 }
 
 static void _deferred_destroy(struct work_struct *work)
@@ -716,6 +725,7 @@ kgsl_context_destroy(struct kref *kref)
 	struct kgsl_context *context = container_of(kref, struct kgsl_context,
 						    refcount);
 	struct kgsl_device *device = context->device;
+	struct kgsl_process_private *process = context->proc_priv;
 
 	trace_kgsl_context_destroy(device, context);
 
@@ -750,9 +760,8 @@ kgsl_context_destroy(struct kref *kref)
 		context->id = KGSL_CONTEXT_INVALID;
 	}
 	write_unlock(&device->context_lock);
-	kgsl_process_private_put(context->proc_priv);
-
 	device->ftbl->drawctxt_destroy(context);
+	kgsl_process_private_put(process);
 }
 
 struct kgsl_device *kgsl_get_device(int dev_idx)
@@ -783,6 +792,8 @@ static struct kgsl_device *kgsl_get_minor(int minor)
 
 	mutex_lock(&kgsl_driver.devlock);
 	ret = kgsl_driver.devp[minor];
+	if (ret && (!smp_load_acquire(&ret->ready) || !try_module_get(ret->ftbl->owner)))
+		ret = NULL;
 	mutex_unlock(&kgsl_driver.devlock);
 
 	return ret;
@@ -913,6 +924,7 @@ static void kgsl_destroy_process_private(struct kref *kref)
 {
 	struct kgsl_process_private *private = container_of(kref,
 			struct kgsl_process_private, refcount);
+	struct module *owner = private->owner;
 
 	mutex_lock(&kgsl_driver.process_mutex);
 
@@ -939,6 +951,7 @@ static void kgsl_destroy_process_private(struct kref *kref)
 		kgsl_mmu_putpagetable(private->pagetable);
 
 	kfree(private);
+	module_put(owner);
 }
 
 void
@@ -999,6 +1012,12 @@ static struct kgsl_process_private *kgsl_process_private_new(
 		put_pid(cur_pid);
 		return ERR_PTR(-ENOMEM);
 	}
+	if (!try_module_get(device->ftbl->owner)) {
+		put_pid(cur_pid);
+		kfree(private);
+		return ERR_PTR(-ENODEV);
+	}
+	private->owner = device->ftbl->owner;
 
 	kref_init(&private->refcount);
 
@@ -1023,6 +1042,7 @@ static struct kgsl_process_private *kgsl_process_private_new(
 		idr_destroy(&private->mem_idr);
 		idr_destroy(&private->syncsource_idr);
 		put_pid(private->pid);
+		module_put(private->owner);
 
 		kfree(private);
 		return ERR_PTR(err);
@@ -1200,6 +1220,7 @@ static int kgsl_release(struct inode *inodep, struct file *filep)
 
 	result = kgsl_close_device(device);
 	pm_runtime_put(&device->pdev->dev);
+	module_put(device->ftbl->owner);
 
 	return result;
 }
@@ -1263,6 +1284,8 @@ static int kgsl_open(struct inode *inodep, struct file *filep)
 		dev_err(device->dev,
 			     "Runtime PM: Unable to wake up the device, rc = %d\n",
 			     result);
+		pm_runtime_put_noidle(&device->pdev->dev);
+		module_put(device->ftbl->owner);
 		return result;
 	}
 	result = 0;
@@ -1297,6 +1320,7 @@ err:
 		filep->private_data = NULL;
 		kfree(dev_priv);
 		pm_runtime_put(&device->pdev->dev);
+		module_put(device->ftbl->owner);
 	}
 	return result;
 }
@@ -1385,33 +1409,6 @@ static inline void kgsl_mem_entry_unset_pend(struct kgsl_mem_entry *entry)
 	spin_lock(&entry->priv->mem_lock);
 	entry->pending_free = 0;
 	spin_unlock(&entry->priv->mem_lock);
-}
-
-struct msm_bus_scale_pdata *kgsl_get_bus_scale_table(struct kgsl_device *device)
-{
-	struct device_node *child = NULL, *parent;
-	char str[24];
-
-	parent = device->pdev->dev.of_node;
-
-	snprintf(str, sizeof(str), "qcom,gpu-bus-table-ddr%d",
-		of_fdt_get_ddrtype());
-
-	child = of_find_compatible_node(parent, NULL, str);
-
-	/* Go with the first bus table node */
-	if (child == NULL)
-		child = of_find_compatible_node(parent, NULL,
-			"qcom,gpu-bus-table");
-
-	if (child) {
-		struct msm_bus_scale_pdata *data = msm_bus_pdata_from_node(
-					device->pdev, child);
-		of_node_put(child);
-		return data;
-	}
-
-	return msm_bus_cl_get_pdata(device->pdev);
 }
 
 /**
@@ -4701,8 +4698,12 @@ static void kgsl_gpumem_vm_open(struct vm_area_struct *vma)
 {
 	struct kgsl_mem_entry *entry = vma->vm_private_data;
 
-	if (kgsl_mem_entry_get(entry) == 0)
+	if (!entry)
+		return;
+	if (kgsl_mem_entry_get(entry) == 0) {
 		vma->vm_private_data = NULL;
+		return;
+	}
 
 	atomic_inc(&entry->map_count);
 }
@@ -4861,23 +4862,40 @@ static unsigned long _gpu_find_svm(struct kgsl_process_private *private,
 static unsigned long _cpu_get_unmapped_area(unsigned long bottom,
 		unsigned long top, unsigned long len, unsigned long align)
 {
-	struct vm_unmapped_area_info info;
-	unsigned long addr, err;
+	unsigned long addr, checked;
+	struct vm_area_struct *vma;
 
-	info.flags = VM_UNMAPPED_AREA_TOPDOWN;
-	info.low_limit = bottom;
-	info.high_limit = top;
-	info.length = len;
-	info.align_offset = 0;
-	info.align_mask = align - 1;
+	bottom = max(bottom, PAGE_SIZE);
+	if (!len || top < bottom || len > top - bottom)
+		return -ENOMEM;
 
-	addr = vm_unmapped_area(&info);
+	addr = ALIGN_DOWN(top - len, align);
+	while (addr >= bottom) {
+		vma = find_vma(current->mm, addr);
+		if (vma && addr + len > vma->vm_start) {
+			if (vma->vm_start < bottom ||
+					len > vma->vm_start - bottom)
+				break;
+			addr = ALIGN_DOWN(vma->vm_start - len, align);
+			continue;
+		}
 
-	if (IS_ERR_VALUE(addr))
-		return addr;
+		/*
+		 * The native hint check enforces mmap_min_addr and stack guard
+		 * gaps; get_unmapped_area also applies the architecture and LSM
+		 * checks. Accept only the exact hint within our GPU address range.
+		 */
+		checked = get_unmapped_area(NULL, addr, len, 0, 0);
+		if (IS_ERR_VALUE(checked))
+			return checked;
+		if (checked == addr)
+			return addr;
+		if (addr - bottom < align)
+			break;
+		addr -= align;
+	}
 
-	err = security_mmap_addr(addr);
-	return err ? err : addr;
+	return -ENOMEM;
 }
 
 static unsigned long _search_range(struct kgsl_process_private *private,
@@ -4972,15 +4990,27 @@ static unsigned long _get_svm_area(struct kgsl_process_private *private,
 		return -ERANGE;
 
 	/* now clamp the range based on the CPU's requirements */
-	start = max_t(uint64_t, start, mmap_min_addr);
+	start = max_t(uint64_t, start, PAGE_SIZE);
 	end = min_t(uint64_t, end, current->mm->mmap_base);
-	if (start >= end)
+	if (start >= end || !len || len > end - start)
 		return -ERANGE;
+	if (ALIGN(start, align) > ALIGN_DOWN(end - len, align))
+		return -ENOMEM;
 
 	if (flags & MAP_FIXED) {
+		struct vm_area_struct *vma;
+
 		/* We must honor alignment requirements */
-		if (!IS_ALIGNED(hint, align))
+		if (!IS_ALIGNED(hint, align) || hint < start || hint > end - len)
 			return -EINVAL;
+		if (flags & MAP_FIXED_NOREPLACE) {
+			vma = find_vma(current->mm, hint);
+			if (vma && hint + len > vma->vm_start)
+				return -EEXIST;
+		}
+		result = get_unmapped_area(NULL, hint, len, 0, MAP_FIXED);
+		if (IS_ERR_VALUE(result))
+			return result;
 
 		/* we must use addr 'hint' or fail */
 		return _gpu_set_svm_region(private, entry, hint, len);
@@ -4991,12 +5021,13 @@ static unsigned long _get_svm_area(struct kgsl_process_private *private,
 		 * See if the hint is usable, if not we will use
 		 * it as the start point for searching.
 		 */
-		addr = clamp_t(unsigned long, hint & ~(align - 1),
-				start, (end - len) & ~(align - 1));
+		addr = clamp_t(unsigned long, ALIGN_DOWN(hint, align),
+				ALIGN(start, align), ALIGN_DOWN(end - len, align));
 
 		vma = find_vma(current->mm, addr);
 
-		if (vma == NULL || ((addr + len) <= vma->vm_start)) {
+		if ((vma == NULL || ((addr + len) <= vma->vm_start)) &&
+				get_unmapped_area(NULL, addr, len, 0, 0) == addr) {
 			result = _gpu_set_svm_region(private, entry, addr, len);
 
 			/* On failure drop down to keep searching */
@@ -5218,6 +5249,7 @@ static void _unregister_device(struct kgsl_device *device)
 	mutex_lock(&kgsl_driver.devlock);
 	for (minor = 0; minor < ARRAY_SIZE(kgsl_driver.devp); minor++) {
 		if (device == kgsl_driver.devp[minor]) {
+			WRITE_ONCE(device->ready, false);
 			device_destroy(kgsl_driver.class,
 				MKDEV(MAJOR(kgsl_driver.major), minor));
 			kgsl_driver.devp[minor] = NULL;
@@ -5266,7 +5298,7 @@ static int _register_device(struct kgsl_device *device)
 	}
 
 	device->dev->dma_mask = &dma_mask;
-	arch_setup_dma_ops(device->dev, 0, 0, NULL, false);
+	device->dev->coherent_dma_mask = dma_mask;
 
 	dev_set_drvdata(&device->pdev->dev, device);
 	return 0;
@@ -5318,8 +5350,8 @@ int kgsl_of_property_read_ddrtype(struct device_node *node, const char *base,
 
 int kgsl_device_platform_probe(struct kgsl_device *device)
 {
+	const char *stage = "power control";
 	int status = -EINVAL;
-	int cpu;
 
 	status = _register_device(device);
 	if (status)
@@ -5334,6 +5366,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 	if (status)
 		goto error;
 
+	stage = "events worker";
 	device->events_worker = kthread_create_worker(0, "kgsl-events");
 
 	if (IS_ERR(device->events_worker)) {
@@ -5344,6 +5377,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	sched_set_fifo(device->events_worker->task);
 
+	stage = "register reservation";
 	if (!devm_request_mem_region(device->dev, device->reg_phys,
 				device->reg_len, device->name)) {
 		dev_err(device->dev, "request_mem_region failed\n");
@@ -5351,6 +5385,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 		goto error_pwrctrl_close;
 	}
 
+	stage = "register mapping";
 	device->reg_virt = devm_ioremap(device->dev, device->reg_phys,
 					device->reg_len);
 
@@ -5360,6 +5395,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 		goto error_pwrctrl_close;
 	}
 
+	stage = "interrupt request";
 	status = kgsl_request_irq(device->pdev, device->pwrctrl.irq_name,
 		kgsl_irq_handler, device);
 	if (status < 0)
@@ -5373,73 +5409,65 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	timer_setup(&device->idle_timer, kgsl_timer, 0);
 
+	stage = "MMU probe and initialization";
 	status = kgsl_mmu_probe(device);
 	if (status != 0)
 		goto error_pwrctrl_close;
 
 	/* Check to see if our device can perform DMA correctly */
+	stage = "coherent DMA mask";
 	status = dma_set_coherent_mask(&device->pdev->dev, KGSL_DMA_BIT_MASK);
 	if (status)
 		goto error_close_mmu;
 
 	/* Allocate memory for dma_parms and set the max_seg_size */
+	stage = "DMA parameters";
 	device->dev->dma_parms =
 		kzalloc(sizeof(*device->dev->dma_parms), GFP_KERNEL);
 
-	dma_set_max_seg_size(device->dev, KGSL_DMA_BIT_MASK);
+	if (!device->dev->dma_parms) {
+		status = -ENOMEM;
+		goto error_close_mmu;
+	}
+	dma_set_max_seg_size(device->dev, UINT_MAX);
+
+	stage = "CPU QoS";
+	status = kgsl_cpu_qos_init(device);
+	if (status)
+		goto error_free_dma_parms;
 
 	/* Initialize the memory pools */
 	kgsl_init_page_pools(device);
 
+	stage = "memory reclaim";
 	status = kgsl_reclaim_init(device);
 	if (status)
-		goto error_close_mmu;
+		goto error_exit_pools;
 
 	idr_init(&device->timelines);
 	spin_lock_init(&device->timelines_lock);
-
-	/*
-	 * The default request type PM_QOS_REQ_ALL_CORES is
-	 * applicable to all CPU cores that are online and
-	 * would have a power impact when there are more
-	 * number of CPUs. PM_QOS_REQ_AFFINE_IRQ request
-	 * type shall update/apply the vote only to that CPU to
-	 * which IRQ's affinity is set to.
-	 */
-#ifdef CONFIG_SMP
-
-	device->pwrctrl.pm_qos_req_dma.type = PM_QOS_REQ_AFFINE_IRQ;
-	device->pwrctrl.pm_qos_req_dma.irq = device->pwrctrl.interrupt_num;
-
-#endif
-	pm_qos_add_request(&device->pwrctrl.pm_qos_req_dma,
-				PM_QOS_CPU_DMA_LATENCY,
-				PM_QOS_DEFAULT_VALUE);
-
-	if (device->pwrctrl.l2pc_cpus_mask) {
-		struct pm_qos_request *qos = &device->pwrctrl.l2pc_cpus_qos;
-
-		qos->type = PM_QOS_REQ_AFFINE_CORES;
-
-		cpumask_empty(&qos->cpus_affine);
-		for_each_possible_cpu(cpu) {
-			if ((1 << cpu) & device->pwrctrl.l2pc_cpus_mask)
-				cpumask_set_cpu(cpu, &qos->cpus_affine);
-		}
-
-		pm_qos_add_request(&device->pwrctrl.l2pc_cpus_qos,
-				PM_QOS_CPU_DMA_LATENCY,
-				PM_QOS_DEFAULT_VALUE);
-	}
 
 	/* Initialize the snapshot engine */
 	kgsl_device_snapshot_init(device);
 
 	/* Initialize common sysfs entries */
-	kgsl_pwrctrl_init_sysfs(device);
+	stage = "power control sysfs";
+	status = kgsl_pwrctrl_init_sysfs(device);
+	if (status)
+		goto error_close_snapshot;
 
 	return 0;
 
+error_close_snapshot:
+	kgsl_device_snapshot_close(device);
+	idr_destroy(&device->timelines);
+	kgsl_reclaim_close();
+error_exit_pools:
+	kgsl_exit_page_pools();
+	kgsl_cpu_qos_close(device);
+error_free_dma_parms:
+	kfree(device->dev->dma_parms);
+	device->dev->dma_parms = NULL;
 error_close_mmu:
 	kgsl_mmu_close(device);
 error_pwrctrl_close:
@@ -5450,12 +5478,13 @@ error_pwrctrl_close:
 error:
 	kgsl_device_debugfs_close(device);
 	_unregister_device(device);
-	return status;
+	return dev_err_probe(&device->pdev->dev, status, "GPU %s\n", stage);
 }
 EXPORT_SYMBOL(kgsl_device_platform_probe);
 
 void kgsl_device_platform_remove(struct kgsl_device *device)
 {
+	kgsl_reclaim_close();
 	kthread_destroy_worker(device->events_worker);
 
 	kfree(device->dev->dma_parms);
@@ -5467,9 +5496,7 @@ void kgsl_device_platform_remove(struct kgsl_device *device)
 
 	kgsl_pwrctrl_uninit_sysfs(device);
 
-	pm_qos_remove_request(&device->pwrctrl.pm_qos_req_dma);
-	if (device->pwrctrl.l2pc_cpus_mask)
-		pm_qos_remove_request(&device->pwrctrl.l2pc_cpus_qos);
+	kgsl_cpu_qos_close(device);
 
 	idr_destroy(&device->context_idr);
 	idr_destroy(&device->timelines);
@@ -5491,6 +5518,17 @@ _flush_mem_workqueue(struct work_struct *work)
 
 static void kgsl_core_exit(void)
 {
+	if (kgsl_cdev_added) {
+		cdev_del(&kgsl_driver.cdev);
+		kgsl_cdev_added = false;
+	}
+	if (!IS_ERR_OR_NULL(kgsl_driver.worker_thread)) {
+		kthread_flush_worker(&kgsl_driver.worker);
+		kthread_stop(kgsl_driver.worker_thread);
+		kgsl_driver.worker_thread = NULL;
+	}
+	kgsl_reclaim_close();
+
 	if (kgsl_driver.workqueue) {
 		destroy_workqueue(kgsl_driver.workqueue);
 		kgsl_driver.workqueue = NULL;
@@ -5504,17 +5542,14 @@ static void kgsl_core_exit(void)
 	kgsl_events_exit();
 	kgsl_core_debugfs_close();
 
-	kgsl_reclaim_close();
-
-	/*
-	 * We call kgsl_sharedmem_uninit_sysfs() and device_unregister()
-	 * only if kgsl_driver.virtdev has been populated.
-	 * We check at least one member of kgsl_driver.virtdev to
-	 * see if it is not NULL (and thus, has been populated).
-	 */
-	if (kgsl_driver.virtdev.class) {
+	kobject_put(kgsl_driver.ptkobj);
+	kgsl_driver.ptkobj = NULL;
+	kobject_put(kgsl_driver.prockobj);
+	kgsl_driver.prockobj = NULL;
+	if (kgsl_virtdev_registered) {
 		kgsl_sharedmem_uninit_sysfs();
 		device_unregister(&kgsl_driver.virtdev);
+		kgsl_virtdev_registered = false;
 	}
 
 	if (kgsl_driver.class) {
@@ -5527,8 +5562,16 @@ static void kgsl_core_exit(void)
 	kfree(memfree.list);
 	memset(&memfree, 0, sizeof(memfree));
 
-	unregister_chrdev_region(kgsl_driver.major,
-		ARRAY_SIZE(kgsl_driver.devp));
+	if (kgsl_chrdev_registered) {
+		unregister_chrdev_region(kgsl_driver.major,
+			ARRAY_SIZE(kgsl_driver.devp));
+		kgsl_chrdev_registered = false;
+	}
+}
+
+static void kgsl_virtdev_release(struct device *dev)
+{
+	/* Embedded in kgsl_driver; its storage belongs to the core module. */
 }
 
 static int __init kgsl_core_init(void)
@@ -5545,6 +5588,7 @@ static int __init kgsl_core_init(void)
 		pr_err("kgsl: alloc_chrdev_region failed err = %d\n", result);
 		goto err;
 	}
+	kgsl_chrdev_registered = true;
 
 	cdev_init(&kgsl_driver.cdev, &kgsl_fops);
 	kgsl_driver.cdev.owner = THIS_MODULE;
@@ -5557,12 +5601,14 @@ static int __init kgsl_core_init(void)
 				kgsl_driver.major, result);
 		goto err;
 	}
+	kgsl_cdev_added = true;
 
 	kgsl_driver.class = class_create(THIS_MODULE, "kgsl");
 
 	if (IS_ERR(kgsl_driver.class)) {
 		result = PTR_ERR(kgsl_driver.class);
 		pr_err("kgsl: failed to create class for kgsl\n");
+		kgsl_driver.class = NULL;
 		goto err;
 	}
 
@@ -5571,12 +5617,17 @@ static int __init kgsl_core_init(void)
 	 * in sysfs
 	 */
 	kgsl_driver.virtdev.class = kgsl_driver.class;
+	kgsl_driver.virtdev.release = kgsl_virtdev_release;
+	kgsl_driver.virtdev.coherent_dma_mask = DMA_BIT_MASK(64);
+	kgsl_driver.virtdev.dma_mask = &kgsl_driver.virtdev.coherent_dma_mask;
 	dev_set_name(&kgsl_driver.virtdev, "kgsl");
 	result = device_register(&kgsl_driver.virtdev);
 	if (result) {
 		pr_err("kgsl: driver_register failed\n");
+		put_device(&kgsl_driver.virtdev);
 		goto err;
 	}
+	kgsl_virtdev_registered = true;
 
 	/* Make kobjects in the virtual device for storing statistics */
 
@@ -5587,6 +5638,10 @@ static int __init kgsl_core_init(void)
 	kgsl_driver.prockobj =
 		kobject_create_and_add("proc",
 				       &kgsl_driver.virtdev.kobj);
+	if (!kgsl_driver.ptkobj || !kgsl_driver.prockobj) {
+		result = -ENOMEM;
+		goto err;
+	}
 
 	kgsl_core_debugfs_init();
 
@@ -5623,12 +5678,15 @@ static int __init kgsl_core_init(void)
 
 	if (IS_ERR(kgsl_driver.worker_thread)) {
 		pr_err("kgsl: unable to start kgsl thread\n");
+		result = PTR_ERR(kgsl_driver.worker_thread);
 		goto err;
 	}
 
 	sched_setscheduler(kgsl_driver.worker_thread, SCHED_FIFO, &param);
 
-	kgsl_events_init();
+	result = kgsl_events_init();
+	if (result)
+		goto err;
 
 	result = kgsl_drawobjs_cache_init();
 	if (result)
@@ -5636,6 +5694,10 @@ static int __init kgsl_core_init(void)
 
 	memfree.list = kcalloc(MEMFREE_ENTRIES, sizeof(struct memfree_entry),
 		GFP_KERNEL);
+	if (!memfree.list) {
+		result = -ENOMEM;
+		goto err;
+	}
 
 	return 0;
 
@@ -5649,3 +5711,10 @@ module_exit(kgsl_core_exit);
 
 MODULE_DESCRIPTION("MSM GPU driver");
 MODULE_LICENSE("GPL v2");
+
+EXPORT_SYMBOL_GPL(gpumem_alloc_entry);
+EXPORT_SYMBOL_GPL(gpumem_free_entry);
+EXPORT_SYMBOL_GPL(kgsl_context_destroy);
+EXPORT_SYMBOL_GPL(kgsl_context_detach);
+EXPORT_SYMBOL_GPL(kgsl_of_property_read_ddrtype);
+EXPORT_SYMBOL_GPL(kgsl_process_private_put);

@@ -4,17 +4,23 @@
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #include <linux/delay.h>
+#include <linux/elf.h>
+#include <linux/firmware.h>
 #include <linux/input.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/of_device.h>
 #include <linux/of_fdt.h>
 #include <linux/module.h>
 #include <linux/msm_kgsl.h>
-#include <linux/msm-bus.h>
 #include <linux/regulator/consumer.h>
 #include <linux/nvmem-consumer.h>
-#include <soc/qcom/scm.h>
+#include <linux/qcom_scm.h>
+#include <linux/soc/qcom/mdt_loader.h>
+#include <linux/vmalloc.h>
+
+#include <asm/dma-no-linear.h>
 
 #include "adreno.h"
 #include "adreno_a3xx.h"
@@ -24,6 +30,9 @@
 #include "adreno_iommu.h"
 #include "adreno_llc.h"
 #include "adreno_trace.h"
+#include "adreno_tz.h"
+#include "kgsl_gmu.h"
+#include "kgsl_rgmu.h"
 #include "kgsl_trace.h"
 
 /* Include the master list of GPU cores that are supported */
@@ -406,6 +415,11 @@ void adreno_gmu_send_nmi(struct adreno_device *adreno_dev)
 
 	/* Make sure the NMI is invoked before we proceed*/
 	wmb();
+}
+
+static void adreno_device_send_nmi(struct kgsl_device *device)
+{
+	adreno_gmu_send_nmi(ADRENO_DEVICE(device));
 }
 
 /*
@@ -976,24 +990,21 @@ static void adreno_of_get_ca_aware_properties(struct adreno_device *adreno_dev,
 	}
 }
 
+static void adreno_remove_dynamic_opps(void *data)
+{
+	dev_pm_opp_remove_all_dynamic(data);
+}
+
 static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 		struct device_node *node)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct device_node *child;
-	int ret;
-
-	/* ADD the GPU OPP table if we define it */
-	if (of_find_property(device->pdev->dev.of_node,
-			"operating-points-v2", NULL)) {
-		ret = dev_pm_opp_of_add_table(&device->pdev->dev);
-		if (ret) {
-			dev_err(device->dev,
-				"Unable to set the GPU OPP table: %d\n", ret);
-			return ret;
-		}
-	}
+	struct device *dev = &device->pdev->dev;
+	unsigned long seen = 0;
+	unsigned int i;
+	int ret = -EINVAL;
 
 	pwr->num_pwrlevels = 0;
 
@@ -1002,14 +1013,10 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 		struct kgsl_pwrlevel *level;
 
 		if (adreno_of_read_property(device->dev, child, "reg", &index))
-			return -EINVAL;
+			goto put_child;
 
-		if (index >= KGSL_MAX_PWRLEVELS) {
-			dev_err(device->dev,
-				"%pOF: Pwrlevel index %d is out of range\n",
-					child, index);
-			continue;
-		}
+		if (index >= KGSL_MAX_PWRLEVELS || test_and_set_bit(index, &seen))
+			goto put_child;
 
 		if (index >= pwr->num_pwrlevels)
 			pwr->num_pwrlevels = index + 1;
@@ -1018,7 +1025,14 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 
 		if (adreno_of_read_property(device->dev, child, "qcom,gpu-freq",
 			&level->gpu_freq))
-			return -EINVAL;
+			goto put_child;
+
+		/* The A630 binding describes ARC levels, not microvolts. */
+		level->arc_level = 0;
+		if (level->gpu_freq &&
+				(of_property_read_u32(child, "qcom,level", &level->arc_level) ||
+				 !level->arc_level || level->arc_level > U16_MAX))
+			goto put_child;
 
 		of_property_read_u32(child, "qcom,acd-level",
 			&level->acd_level);
@@ -1029,7 +1043,7 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 			dev_err(device->dev,
 				"%pOF: Couldn't read the bus frequency for power level %d\n",
 				child, index);
-			return ret;
+			goto put_child;
 		}
 
 		level->bus_min = level->bus_freq;
@@ -1039,9 +1053,35 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 		level->bus_max = level->bus_freq;
 		kgsl_of_property_read_ddrtype(child,
 			"qcom,bus-max", &level->bus_max);
+		ret = -EINVAL;
 	}
 
+	/* Legacy HFI indexes a contiguous table with the off level last. */
+	if (pwr->num_pwrlevels < 2 ||
+			seen != GENMASK(pwr->num_pwrlevels - 1, 0) ||
+			pwr->pwrlevels[pwr->num_pwrlevels - 1].gpu_freq)
+		return -EINVAL;
+	for (i = 1; i < pwr->num_pwrlevels; i++) {
+		if (pwr->pwrlevels[i - 1].gpu_freq <= pwr->pwrlevels[i].gpu_freq)
+			return -EINVAL;
+	}
+
+	if (of_find_property(dev->of_node, "operating-points-v2", NULL))
+		return devm_pm_opp_of_add_table(dev);
+
+	ret = devm_add_action_or_reset(dev, adreno_remove_dynamic_opps, dev);
+	if (ret)
+		return ret;
+	for (i = 0; i < pwr->num_pwrlevels - 1; i++) {
+		ret = dev_pm_opp_add(dev, pwr->pwrlevels[i].gpu_freq, 0);
+		if (ret)
+			return ret;
+	}
 	return 0;
+
+put_child:
+	of_node_put(child);
+	return ret;
 }
 
 static void adreno_of_get_bimc_iface_clk(struct adreno_device *adreno_dev,
@@ -1457,6 +1497,7 @@ static int adreno_probe_efuse(struct platform_device *pdev,
 static int adreno_probe(struct platform_device *pdev)
 {
 	const struct of_device_id *of_id;
+	const char *stage;
 	struct adreno_device *adreno_dev;
 	struct kgsl_device *device;
 	int status;
@@ -1488,6 +1529,8 @@ static int adreno_probe(struct platform_device *pdev)
 	/* Get the chip ID from the DT and set up target specific parameters */
 	if (adreno_identify_gpu(adreno_dev))
 		return -ENODEV;
+	if (!adreno_is_a630(adreno_dev))
+		return -ENODEV;
 
 	status = adreno_of_get_power(adreno_dev, pdev);
 	if (status) {
@@ -1500,6 +1543,11 @@ static int adreno_probe(struct platform_device *pdev)
 	 * Another part of GPU power probe in platform_probe
 	 * needs GMU initialized.
 	 */
+	device->gmu_core.cm3_ops = &adreno_a6xx_gmudev;
+	device->gmu_core.pcc_ops = &adreno_a6xx_rgmudev;
+	device->gmu_core.pcc_irq = rgmu_irq_handler;
+	device->gmu_core.pcc_oob_irq = oob_irq_handler;
+	device->gmu_core.send_nmi = adreno_device_send_nmi;
 	status = gmu_core_probe(device);
 	if (status) {
 		device->pdev = NULL;
@@ -1529,6 +1577,7 @@ static int adreno_probe(struct platform_device *pdev)
 
 	status = kgsl_device_platform_probe(device);
 	if (status) {
+		gmu_core_remove(device);
 		device->pdev = NULL;
 		return status;
 	}
@@ -1562,16 +1611,19 @@ static int adreno_probe(struct platform_device *pdev)
 	if (ADRENO_FEATURE(adreno_dev, ADRENO_APRIV))
 		priv |= KGSL_MEMDESC_PRIVILEGED;
 
+	stage = "memstore allocation";
 	status = kgsl_allocate_global(device, &device->memstore,
 		KGSL_MEMSTORE_SIZE, 0, priv, "memstore");
 
 	if (status)
 		goto out;
 
+	stage = "ringbuffer probe";
 	status = adreno_ringbuffer_probe(adreno_dev);
 	if (status)
 		goto out;
 
+	stage = "dispatcher initialization";
 	status = adreno_dispatcher_init(adreno_dev);
 	if (status)
 		goto out;
@@ -1583,7 +1635,14 @@ static int adreno_probe(struct platform_device *pdev)
 
 	adreno_sysfs_init(adreno_dev);
 
-	kgsl_pwrscale_init(&pdev->dev, CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
+	stage = "power scaling";
+	status = kgsl_pwrscale_init(&pdev->dev, "msm-adreno-tz");
+	if (status) {
+		adreno_sysfs_close(adreno_dev);
+		adreno_profile_close(adreno_dev);
+		adreno_dispatcher_close(adreno_dev);
+		goto out;
+	}
 
 	/* Initialize coresight for the target */
 	adreno_coresight_init(adreno_dev);
@@ -1620,11 +1679,14 @@ static int adreno_probe(struct platform_device *pdev)
 #endif
 out:
 	if (status) {
+		dev_err_probe(&pdev->dev, status, "GPU %s\n", stage);
 		adreno_ringbuffer_close(adreno_dev);
 		kgsl_free_global(device, &device->memstore);
+		gmu_core_remove(device);
 		kgsl_device_platform_remove(device);
 		device->pdev = NULL;
-	}
+	} else
+		smp_store_release(&device->ready, true);
 
 	return status;
 }
@@ -1652,6 +1714,248 @@ static void _adreno_free_memories(struct adreno_device *adreno_dev)
 	kgsl_free_global(device, &pm4_fw->memdesc);
 }
 
+#define ADRENO_ZAP_PAS_ID 13
+
+static void *a630_zap_map(struct adreno_device *adreno_dev,
+		struct reserved_mem *rmem, size_t size)
+{
+	struct page **pages;
+	void *mapping;
+	size_t count, i;
+
+	if (!adreno_dev->zap_pages)
+		return memremap(rmem->base, size, MEMREMAP_WC);
+	if (!size || size > adreno_dev->zap_size)
+		return NULL;
+	count = DIV_ROUND_UP(size, PAGE_SIZE);
+	pages = kcalloc(count, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return NULL;
+	for (i = 0; i < count; i++)
+		pages[i] = adreno_dev->zap_pages + i;
+	mapping = vmap(pages, count, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+	kfree(pages);
+	return mapping;
+}
+
+static void a630_zap_unmap(struct adreno_device *adreno_dev, void *mapping)
+{
+	if (adreno_dev->zap_pages)
+		vunmap(mapping);
+	else
+		memunmap(mapping);
+}
+
+static int a630_zap_shutdown(struct adreno_device *adreno_dev)
+{
+	int ret;
+
+	if (!adreno_dev->zap_pas_active)
+		return 0;
+	ret = qcom_scm_pas_shutdown_retry(ADRENO_ZAP_PAS_ID);
+	if (!ret) {
+		adreno_dev->zap_pas_active = false;
+		adreno_dev->zap_loaded = false;
+	}
+	return ret;
+}
+
+static int a630_zap_load_region(struct adreno_device *adreno_dev,
+		const struct firmware *fw,
+		const char *filename, struct reserved_mem *rmem, size_t size)
+{
+	struct device *dev = &KGSL_DEVICE(adreno_dev)->pdev->dev;
+	const struct elf32_hdr *ehdr = (const void *)fw->data;
+	const struct elf32_phdr *phdrs = (const void *)(ehdr + 1);
+	const char *stage = "metadata read";
+	size_t metadata_size, allocation_size, align = SZ_4K;
+	phys_addr_t base = rmem->base, minimum = PHYS_ADDR_MAX;
+	struct page *pages;
+	void *metadata, *mapping;
+	bool relocate = false;
+	int i, ret, shutdown_ret;
+
+	/* qcom_mdt_get_size() has already validated the program headers. */
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		if (phdrs[i].p_type != PT_LOAD || !phdrs[i].p_memsz ||
+		    (phdrs[i].p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH)
+			continue;
+		if (phdrs[i].p_flags & QCOM_MDT_RELOCATABLE) {
+			relocate = true;
+			if (phdrs[i].p_paddr <= minimum) {
+				minimum = phdrs[i].p_paddr;
+				align = phdrs[i].p_align;
+			}
+		}
+	}
+
+	metadata = qcom_mdt_read_metadata(dev, fw, filename, &metadata_size,
+			false, NULL);
+	if (IS_ERR(metadata)) {
+		ret = PTR_ERR(metadata);
+		goto error;
+	}
+	stage = "metadata bounds";
+	allocation_size = rmem->size;
+	if (relocate) {
+		align = align >= SZ_4M ? SZ_4M : align >= SZ_1M ? SZ_1M : SZ_4K;
+		if (size > SIZE_MAX - (align - 1)) {
+			ret = -EOVERFLOW;
+			goto free_metadata;
+		}
+		allocation_size = ALIGN(size, align);
+	}
+	if (!metadata_size || metadata_size > allocation_size) {
+		ret = -EINVAL;
+		goto free_metadata;
+	}
+	stage = "previous PAS shutdown";
+	ret = a630_zap_shutdown(adreno_dev);
+	if (ret)
+		goto free_metadata;
+	if (relocate) {
+		stage = "PIL DMA allocation";
+		if (!adreno_dev->zap_pages) {
+			pages = arm64_dma_alloc_no_linear(dev, allocation_size, &base);
+			if (IS_ERR(pages)) {
+				ret = PTR_ERR(pages);
+				goto free_metadata;
+			}
+			adreno_dev->zap_pages = pages;
+			adreno_dev->zap_phys = base;
+			adreno_dev->zap_size = allocation_size;
+		} else if (adreno_dev->zap_size < allocation_size) {
+			ret = -ENOMEM;
+			goto free_metadata;
+		}
+		base = adreno_dev->zap_phys;
+	} else if (adreno_dev->zap_pages) {
+		ret = -EINVAL;
+		goto free_metadata;
+	}
+	stage = "region mapping";
+	mapping = a630_zap_map(adreno_dev, rmem, metadata_size);
+	if (!mapping) {
+		ret = -ENOMEM;
+		goto free_metadata;
+	}
+
+	/* Match PIL: metadata at the base of the retained image allocation. */
+	memcpy(mapping, metadata, metadata_size);
+	wmb();
+	dev_info(dev, "ZAP metadata %zu bytes at %pa, allocation %zu bytes, Normal-NC\n",
+		metadata_size, &base, allocation_size);
+	stage = "PAS metadata initialization";
+	adreno_dev->zap_pas_active = true;
+	ret = qcom_scm_pas_init_image(ADRENO_ZAP_PAS_ID, base);
+	a630_zap_unmap(adreno_dev, mapping);
+	if (ret)
+		goto shutdown;
+	stage = "PAS memory setup";
+	ret = qcom_scm_pas_mem_setup(ADRENO_ZAP_PAS_ID, base, size);
+	if (ret)
+		goto shutdown;
+	stage = "segment load";
+	mapping = a630_zap_map(adreno_dev, rmem, size);
+	if (!mapping) {
+		ret = -ENOMEM;
+		goto shutdown;
+	}
+	ret = qcom_mdt_load_no_init(dev, fw, filename, ADRENO_ZAP_PAS_ID,
+			mapping, base, size, NULL);
+	wmb();
+	a630_zap_unmap(adreno_dev, mapping);
+	if (ret)
+		/* Cover early errors and retry the loader's unchecked shutdown. */
+		goto shutdown;
+	stage = "PAS authentication";
+	ret = qcom_scm_pas_auth_and_reset(ADRENO_ZAP_PAS_ID);
+	if (!ret)
+		goto free_metadata;
+shutdown:
+	shutdown_ret = a630_zap_shutdown(adreno_dev);
+	if (shutdown_ret)
+		dev_err(dev, "ZAP PAS cleanup failed: %d\n", shutdown_ret);
+free_metadata:
+	kfree(metadata);
+error:
+	if (ret)
+		dev_err(dev, "ZAP %s failed: %d\n", stage, ret);
+	return ret;
+}
+
+int adreno_legacy_zap_load(struct adreno_device *adreno_dev, const char *name)
+{
+	struct device *dev = &KGSL_DEVICE(adreno_dev)->pdev->dev;
+	struct device_node *zap, *mem;
+	struct reserved_mem *rmem;
+	const struct firmware *fw;
+	char split_name[64];
+	const char *filename;
+	void *mapping;
+	ssize_t size;
+	int ret;
+
+	if (!name || adreno_dev->zap_loaded)
+		return 0;
+
+	zap = of_get_child_by_name(dev->of_node, "zap-shader");
+	if (!zap)
+		return -ENODEV;
+	mem = of_parse_phandle(zap, "memory-region", 0);
+	rmem = mem ? of_reserved_mem_lookup(mem) : NULL;
+	of_node_put(mem);
+	if (!rmem) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+	ret = of_property_read_string(zap, "firmware-name", &filename);
+	if (ret)
+		goto put_node;
+	ret = request_firmware_direct(&fw, filename, dev);
+	if (ret == -ENOENT) {
+		/* The retained 17.2 vendor firmware ships a split MDT image. */
+		if (snprintf(split_name, sizeof(split_name), "%s.mdt", name) >= sizeof(split_name)) {
+			ret = -ENAMETOOLONG;
+			goto put_node;
+		}
+		filename = split_name;
+		ret = request_firmware_direct(&fw, filename, dev);
+	}
+	if (ret)
+		goto put_node;
+	size = qcom_mdt_get_size(fw);
+	if (size <= 0 || size > rmem->size) {
+		ret = size < 0 ? size : -EINVAL;
+		goto release_fw;
+	}
+	if (adreno_is_a630(adreno_dev)) {
+		ret = a630_zap_load_region(adreno_dev, fw, filename, rmem, size);
+		if (!ret)
+			adreno_dev->zap_loaded = true;
+		goto release_fw;
+	}
+	mapping = memremap(rmem->base, size, MEMREMAP_WC);
+	if (!mapping) {
+		ret = -ENOMEM;
+		goto release_fw;
+	}
+	ret = qcom_mdt_load(dev, fw, filename, ADRENO_ZAP_PAS_ID,
+			mapping, rmem->base, size, NULL);
+	if (!ret)
+		ret = qcom_scm_pas_auth_and_reset(ADRENO_ZAP_PAS_ID);
+	memunmap(mapping);
+	if (!ret)
+		adreno_dev->zap_loaded = true;
+release_fw:
+	release_firmware(fw);
+put_node:
+	of_node_put(zap);
+	if (ret)
+		dev_err(dev, "ZAP firmware load failed: %d\n", ret);
+	return ret;
+}
+
 static int adreno_remove(struct platform_device *pdev)
 {
 	const struct of_device_id *of_id;
@@ -1667,17 +1971,44 @@ static int adreno_remove(struct platform_device *pdev)
 	device = KGSL_DEVICE(adreno_dev);
 	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
-	if (gpudev->remove != NULL)
-		gpudev->remove(adreno_dev);
-
-	/* The memory is fading */
-	_adreno_free_memories(adreno_dev);
-
+	WRITE_ONCE(device->ready, false);
 #ifdef CONFIG_INPUT
 	if (adreno_input_handler.private)
 		input_unregister_handler(&adreno_input_handler);
 #endif
+	cancel_work_sync(&adreno_dev->input_work);
 	adreno_sysfs_close(adreno_dev);
+	kgsl_pwrscale_close(device);
+	kgsl_pwrctrl_uninit_sysfs(device);
+	/* Stop the scheduler before shutting down the hardware it can access. */
+	adreno_dispatcher_quiesce(adreno_dev);
+	mutex_lock(&device->mutex);
+	if (kgsl_pwrctrl_change_state(device, KGSL_STATE_INIT))
+		dev_err(device->dev, "GPU shutdown failed during remove\n");
+	mutex_unlock(&device->mutex);
+	del_timer_sync(&device->idle_timer);
+	cancel_work_sync(&device->idle_check_ws);
+	adreno_dispatcher_close(adreno_dev);
+	kthread_flush_worker(device->events_worker);
+	flush_workqueue(kgsl_driver.mem_workqueue);
+
+	if (gpudev->remove != NULL)
+		gpudev->remove(adreno_dev);
+	_adreno_free_memories(adreno_dev);
+	if (adreno_is_a630(adreno_dev)) {
+		int ret = a630_zap_shutdown(adreno_dev);
+
+		if (!ret && adreno_dev->zap_pages)
+			ret = arm64_dma_free_no_linear(&pdev->dev,
+				adreno_dev->zap_pages, adreno_dev->zap_size);
+		if (ret)
+			dev_err(device->dev, "ZAP shutdown/release failed: %d; retaining region\n", ret);
+		else {
+			adreno_dev->zap_pages = NULL;
+			adreno_dev->zap_phys = 0;
+			adreno_dev->zap_size = 0;
+		}
+	}
 
 	adreno_coresight_remove(adreno_dev);
 	adreno_profile_close(adreno_dev);
@@ -1686,9 +2017,6 @@ static int adreno_remove(struct platform_device *pdev)
 	adreno_llc_putd(adreno_dev->gpu_llc_slice);
 	adreno_llc_putd(adreno_dev->gpuhtw_llc_slice);
 
-	kgsl_pwrscale_close(device);
-
-	adreno_dispatcher_close(adreno_dev);
 	adreno_ringbuffer_close(adreno_dev);
 
 	adreno_fault_detect_stop(adreno_dev);
@@ -1704,14 +2032,21 @@ static int adreno_remove(struct platform_device *pdev)
 
 	kgsl_free_global(device, &device->memstore);
 
-	kgsl_device_platform_remove(device);
+	if (adreno_dev->zap_loaded) {
+		int ret = qcom_scm_pas_shutdown_retry(ADRENO_ZAP_PAS_ID);
 
-	gmu_core_remove(device);
+		if (!ret)
+			adreno_dev->zap_loaded = false;
+		else
+			dev_err(&pdev->dev, "ZAP PAS shutdown failed: %d\n", ret);
+	}
 
 	if (test_bit(ADRENO_DEVICE_PWRON_FIXUP, &adreno_dev->priv)) {
 		kgsl_free_global(device, &adreno_dev->pwron_fixup);
 		clear_bit(ADRENO_DEVICE_PWRON_FIXUP, &adreno_dev->priv);
 	}
+	gmu_core_remove(device);
+	kgsl_device_platform_remove(device);
 	clear_bit(ADRENO_DEVICE_INITIALIZED, &adreno_dev->priv);
 
 	return 0;
@@ -2089,8 +2424,7 @@ static int _adreno_start(struct adreno_device *adreno_dev)
 	kgsl_pwrctrl_update_l2pc(&adreno_dev->dev,
 			KGSL_L2PC_WAKEUP_TIMEOUT);
 
-	pm_qos_update_request(&device->pwrctrl.pm_qos_req_dma,
-			pmqos_wakeup_vote);
+	kgsl_cpu_qos_vote(device, pmqos_wakeup_vote);
 
 	regulator_left_on = regulators_left_on(device);
 
@@ -2098,9 +2432,6 @@ static int _adreno_start(struct adreno_device *adreno_dev)
 	 * Keep high bus vote to reduce AHB latency
 	 * during FW loading and wakeup.
 	 */
-	if (device->pwrctrl.gpu_cfg)
-		msm_bus_scale_client_update_request(device->pwrctrl.gpu_cfg,
-			KGSL_GPU_CFG_PATH_HIGH);
 
 	/* Put the GPU in a responsive state */
 	status = kgsl_pwrctrl_change_state(device, KGSL_STATE_AWARE);
@@ -2322,8 +2653,7 @@ static int _adreno_start(struct adreno_device *adreno_dev)
 	set_bit(ADRENO_DEVICE_STARTED, &adreno_dev->priv);
 
 	if (pmqos_active_vote != pmqos_wakeup_vote)
-		pm_qos_update_request(&device->pwrctrl.pm_qos_req_dma,
-				pmqos_active_vote);
+		kgsl_cpu_qos_vote(device, pmqos_active_vote);
 
 	/* Send OOB request to allow IFPC */
 	gmu_core_dev_oob_clear(device, oob_gpu);
@@ -2337,9 +2667,6 @@ static int _adreno_start(struct adreno_device *adreno_dev)
 	 * sure CPU to GPU AHB infrastructure clocks are running at-least
 	 * at minimum frequency.
 	 */
-	if (device->pwrctrl.gpu_cfg)
-		msm_bus_scale_client_update_request(device->pwrctrl.gpu_cfg,
-			KGSL_GPU_CFG_PATH_LOW);
 
 	return 0;
 
@@ -2358,12 +2685,8 @@ error_pwr_off:
 	kgsl_pwrctrl_change_state(device, state);
 
 	if (pmqos_active_vote != pmqos_wakeup_vote)
-		pm_qos_update_request(&device->pwrctrl.pm_qos_req_dma,
-				pmqos_active_vote);
+		kgsl_cpu_qos_vote(device, pmqos_active_vote);
 
-	if (device->pwrctrl.gpu_cfg)
-		msm_bus_scale_client_update_request(device->pwrctrl.gpu_cfg,
-			KGSL_GPU_CFG_PATH_OFF);
 	return status;
 }
 
@@ -2471,9 +2794,6 @@ no_gx_power:
 	 */
 	adreno_set_active_ctxs_null(adreno_dev);
 
-	if (device->pwrctrl.gpu_cfg)
-		msm_bus_scale_client_update_request(device->pwrctrl.gpu_cfg,
-			KGSL_GPU_CFG_PATH_OFF);
 
 	clear_bit(ADRENO_DEVICE_STARTED, &adreno_dev->priv);
 
@@ -4004,26 +4324,14 @@ static void adreno_clk_set_options(struct kgsl_device *device, const char *name,
 
 static void adreno_iommu_sync(struct kgsl_device *device, bool sync)
 {
-	struct scm_desc desc = {0};
-	int ret;
-
 	if (!ADRENO_QUIRK(ADRENO_DEVICE(device), ADRENO_QUIRK_IOMMU_SYNC))
 		return;
 
-	if (sync) {
+	if (sync)
 		mutex_lock(&kgsl_mmu_sync);
-		desc.args[0] = true;
-		desc.arginfo = SCM_ARGS(1);
-		ret = scm_call2_atomic(SCM_SIP_FNID(SCM_SVC_PWR, 0x8), &desc);
-		if (ret)
-			dev_err(device->dev,
-				     "MMU sync with Hypervisor off %x\n", ret);
-	} else {
-		desc.args[0] = false;
-		desc.arginfo = SCM_ARGS(1);
-		scm_call2_atomic(SCM_SIP_FNID(SCM_SVC_PWR, 0x8), &desc);
+	qcom_scm_mmu_sync(sync);
+	if (!sync)
 		mutex_unlock(&kgsl_mmu_sync);
-	}
 }
 
 static void _regulator_disable(struct device *dev,
@@ -4100,6 +4408,8 @@ u32 adreno_get_ucode_version(const u32 *data)
 }
 
 static const struct kgsl_functable adreno_functable = {
+	.owner = THIS_MODULE,
+	.schedule_dispatcher = adreno_dispatcher_schedule,
 	/* Mandatory functions */
 	.regread = adreno_regread,
 	.regwrite = adreno_regwrite,
@@ -4154,6 +4464,8 @@ static struct platform_driver adreno_platform_driver = {
 	.id_table = adreno_id_table,
 	.driver = {
 		.name = DEVICE_3D_NAME,
+		/* Static GPU state is pinned by open files, not by a hot-unbind path. */
+		.suppress_bind_attrs = true,
 		.pm = &kgsl_pm_ops,
 		.of_match_table = adreno_match_table,
 	}
@@ -4184,6 +4496,7 @@ static struct platform_driver kgsl_bus_platform_driver = {
 	.probe = adreno_busmon_probe,
 	.driver = {
 		.name = "kgsl-busmon",
+		.suppress_bind_attrs = true,
 		.of_match_table = busmon_match_table,
 	}
 };
@@ -4192,14 +4505,19 @@ static int __init kgsl_3d_init(void)
 {
 	int ret;
 
-	ret = platform_driver_register(&kgsl_bus_platform_driver);
+	ret = adreno_tz_register();
 	if (ret)
 		return ret;
+	ret = platform_driver_register(&kgsl_bus_platform_driver);
+	if (ret)
+		goto unregister_tz;
 
 	ret = platform_driver_register(&adreno_platform_driver);
-	if (ret)
-		platform_driver_unregister(&kgsl_bus_platform_driver);
-
+	if (!ret)
+		return 0;
+	platform_driver_unregister(&kgsl_bus_platform_driver);
+unregister_tz:
+	adreno_tz_unregister();
 	return ret;
 }
 
@@ -4207,6 +4525,7 @@ static void __exit kgsl_3d_exit(void)
 {
 	platform_driver_unregister(&adreno_platform_driver);
 	platform_driver_unregister(&kgsl_bus_platform_driver);
+	adreno_tz_unregister();
 }
 
 module_init(kgsl_3d_init);

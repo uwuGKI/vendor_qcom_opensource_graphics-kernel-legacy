@@ -561,6 +561,10 @@ struct adreno_device {
 	void *gpuhtw_llc_slice;
 	bool gpuhtw_llc_slice_enable;
 	unsigned int zap_loaded;
+	struct page *zap_pages;
+	phys_addr_t zap_phys;
+	size_t zap_size;
+	bool zap_pas_active;
 	unsigned int soc_hw_rev;
 	/*
 	 * @perfcounter: Flag to clear perfcounters across contexts and
@@ -1075,6 +1079,7 @@ long adreno_ioctl_helper(struct kgsl_device_private *dev_priv,
 
 int a5xx_critical_packet_submit(struct adreno_device *adreno_dev,
 		struct adreno_ringbuffer *rb);
+int adreno_legacy_zap_load(struct adreno_device *adreno_dev, const char *name);
 int adreno_set_unsecured_mode(struct adreno_device *adreno_dev,
 		struct adreno_ringbuffer *rb);
 void adreno_spin_idle_debug(struct adreno_device *adreno_dev, const char *str);

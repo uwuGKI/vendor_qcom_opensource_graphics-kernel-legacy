@@ -1026,24 +1026,3 @@ int adreno_ib_create_object_list(struct kgsl_device *device,
 
 	return ret;
 }
-
-/*
- * adreno_ib_destroy_obj_list() - Destroy an ib object list
- * @ib_obj_list: List to destroy
- *
- * Free up all resources used by an ib_obj_list
- */
-void adreno_ib_destroy_obj_list(struct adreno_ib_object_list *ib_obj_list)
-{
-	int i;
-
-	if (!ib_obj_list)
-		return;
-
-	for (i = 0; i < ib_obj_list->num_objs; i++) {
-		if (ib_obj_list->obj_list[i].entry)
-			kgsl_mem_entry_put(ib_obj_list->obj_list[i].entry);
-	}
-	vfree(ib_obj_list->obj_list);
-	kfree(ib_obj_list);
-}

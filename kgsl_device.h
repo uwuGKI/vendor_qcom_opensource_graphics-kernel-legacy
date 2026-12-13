@@ -104,6 +104,8 @@ struct kgsl_event;
 struct kgsl_snapshot;
 
 struct kgsl_functable {
+	struct module *owner;
+	void (*schedule_dispatcher)(struct kgsl_device *device);
 	/* Mandatory functions - these functions must be implemented
 	 * by the client device.  The driver will not check for a NULL
 	 * pointer before calling the hook.
@@ -234,6 +236,8 @@ struct kgsl_sparseobj_node {
 };
 
 struct kgsl_device {
+	/* Publish the character device only after Adreno probe has finished. */
+	bool ready;
 	struct device *dev;
 	const char *name;
 	uint32_t flags;
@@ -318,6 +322,7 @@ struct kgsl_device {
 	/* Number of active contexts seen globally for this device */
 	int active_context_count;
 	struct kobject *gpu_sysfs_kobj;
+	struct list_head gpu_sysfs_files;
 	struct clk *l3_clk;
 	unsigned int l3_freq[MAX_L3_LEVELS];
 	unsigned int num_l3_pwrlevels;
@@ -447,6 +452,8 @@ struct kgsl_context {
  * @ctxt_count_lock: Spinlock to protect ctxt_count
  */
 struct kgsl_process_private {
+	/* Survives the fd when shmem VMAs or deferred contexts still exist. */
+	struct module *owner;
 	unsigned long priv;
 	struct pid *pid;
 	char comm[TASK_COMM_LEN];
@@ -479,6 +486,7 @@ struct kgsl_process_private {
 	 * @fg_work: Work struct to schedule foreground work
 	 */
 	struct work_struct fg_work;
+	struct list_head reclaim_list;
 	/**
 	 * @reclaim_lock: Mutex lock to protect KGSL_PROC_PINNED_STATE
 	 */
@@ -580,31 +588,12 @@ static inline void kgsl_process_add_stats(struct kgsl_process_private *priv,
 
 	if (ret > priv->stats[type].max)
 		priv->stats[type].max = ret;
-	add_mm_counter(current->mm, MM_UNRECLAIMABLE, (size >> PAGE_SHIFT));
 }
 
 static inline void kgsl_process_sub_stats(struct kgsl_process_private *priv,
 	unsigned int type, uint64_t size)
 {
-	struct pid *pid_struct;
-	struct task_struct *task;
-	struct mm_struct *mm;
-
 	atomic_long_sub(size, &priv->stats[type].cur);
-	pid_struct = find_get_pid(pid_nr(priv->pid));
-	if (pid_struct) {
-		task = get_pid_task(pid_struct, PIDTYPE_PID);
-		if (task) {
-			mm = get_task_mm(task);
-			if (mm) {
-				add_mm_counter(mm, MM_UNRECLAIMABLE,
-					-(size >> PAGE_SHIFT));
-				mmput(mm);
-			}
-			put_task_struct(task);
-		}
-		put_pid(pid_struct);
-	}
 }
 
 static inline bool kgsl_is_register_offset(struct kgsl_device *device,
@@ -690,7 +679,7 @@ void kgsl_device_snapshot(struct kgsl_device *device,
 			struct kgsl_context *context, bool gmu_fault);
 void kgsl_device_snapshot_close(struct kgsl_device *device);
 
-void kgsl_events_init(void);
+int kgsl_events_init(void);
 void kgsl_events_exit(void);
 
 void kgsl_context_detach(struct kgsl_context *context);
@@ -991,8 +980,6 @@ int kgsl_query_property_list(struct kgsl_device *device, u32 *list, u32 count);
  *
  * Return: Pointer to the structure containing the parsed bus scaling data
  */
-struct msm_bus_scale_pdata *kgsl_get_bus_scale_table(
-	struct kgsl_device *device);
 
 /**
  * struct kgsl_pwr_limit - limit structure for each client

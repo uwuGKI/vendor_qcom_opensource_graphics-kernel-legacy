@@ -18,3 +18,6 @@ EXPORT_TRACEPOINT_SYMBOL(kgsl_user_pwrlevel_constraint);
 EXPORT_TRACEPOINT_SYMBOL(kgsl_constraint);
 
 EXPORT_TRACEPOINT_SYMBOL(gpu_frequency);
+EXPORT_TRACEPOINT_SYMBOL_GPL(kgsl_clock_throttling);
+EXPORT_TRACEPOINT_SYMBOL_GPL(kgsl_gmu_oob_set);
+EXPORT_TRACEPOINT_SYMBOL_GPL(kgsl_gmu_oob_clear);

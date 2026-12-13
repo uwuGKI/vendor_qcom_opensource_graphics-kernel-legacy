@@ -6,6 +6,8 @@
 #ifndef __ADRENO_IB_PARSER__
 #define __ADRENO_IB_PARSER__
 
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include "adreno.h"
 
 extern const unsigned int a3xx_cp_addr_regs[];
@@ -170,6 +172,17 @@ int adreno_ib_create_object_list(
 		uint64_t gpuaddr, uint64_t dwords, uint64_t ib2base,
 		struct adreno_ib_object_list **out_ib_obj_list);
 
-void adreno_ib_destroy_obj_list(struct adreno_ib_object_list *ib_obj_list);
+static inline void adreno_ib_destroy_obj_list(struct adreno_ib_object_list *list)
+{
+	int i;
+
+	if (!list)
+		return;
+	for (i = 0; i < list->num_objs; i++)
+		if (list->obj_list[i].entry)
+			kgsl_mem_entry_put(list->obj_list[i].entry);
+	vfree(list->obj_list);
+	kfree(list);
+}
 
 #endif
