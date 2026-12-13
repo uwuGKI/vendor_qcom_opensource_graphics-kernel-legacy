@@ -5,7 +5,7 @@
 #ifndef __ADRENO_LLC_H
 #define __ADRENO_LLC_H
 
-#include <linux/soc/qcom/llcc-qcom.h>
+#include <platform/linux/soc/qcom/llcc-qcom.h>
 
 #include "adreno.h"
 

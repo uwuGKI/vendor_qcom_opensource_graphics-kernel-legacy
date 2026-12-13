@@ -8,7 +8,7 @@
 #include <linux/firmware.h>
 #include <linux/of.h>
 #include <linux/slab.h>
-#include <linux/qcom_scm.h>
+#include <platform/linux/qcom_scm.h>
 
 #include "adreno.h"
 #include "adreno_a5xx.h"

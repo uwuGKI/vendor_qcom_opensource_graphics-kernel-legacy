@@ -17,7 +17,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
-#include <soc/qcom/cmd-db.h>
+#include <platform/soc/qcom/cmd-db.h>
 #include <asm/unaligned.h>
 
 #include "adreno.h"

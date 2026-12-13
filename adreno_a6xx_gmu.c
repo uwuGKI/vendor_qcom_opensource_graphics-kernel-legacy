@@ -9,7 +9,7 @@
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
-#include <soc/qcom/cmd-db.h>
+#include <platform/soc/qcom/cmd-db.h>
 
 #include "adreno.h"
 #include "adreno_a6xx.h"

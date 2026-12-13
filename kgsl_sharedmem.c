@@ -8,7 +8,7 @@
 #include <linux/dma-map-ops.h>
 #include <linux/highmem.h>
 #include <linux/slab.h>
-#include <linux/qcom_scm.h>
+#include <platform/linux/qcom_scm.h>
 #include <soc/qcom/secure_buffer.h>
 #include <linux/shmem_fs.h>
 #include <linux/bitfield.h>

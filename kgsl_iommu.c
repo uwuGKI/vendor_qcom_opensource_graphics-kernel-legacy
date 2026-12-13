@@ -14,7 +14,7 @@
 #include <linux/seq_file.h>
 #include <linux/delay.h>
 #include <linux/random.h>
-#include <linux/qcom_scm.h>
+#include <platform/linux/qcom_scm.h>
 #include <linux/qcom-iommu-util.h>
 #include <soc/qcom/secure_buffer.h>
 

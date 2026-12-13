@@ -10,9 +10,9 @@
 #include <linux/interconnect.h>
 #include <linux/math64.h>
 #include <linux/of.h>
-#include <soc/qcom/cmd-db.h>
+#include <platform/soc/qcom/cmd-db.h>
 #include <soc/qcom/of_common.h>
-#include <soc/qcom/tcs.h>
+#include <platform/soc/qcom/tcs.h>
 
 #include "kgsl_bus.h"
 

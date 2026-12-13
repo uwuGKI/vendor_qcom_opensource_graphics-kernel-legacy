@@ -5,7 +5,7 @@
 #ifndef __KGSL_IOMMU_H
 #define __KGSL_IOMMU_H
 
-#include <linux/adreno-smmu-priv.h>
+#include <platform/linux/adreno-smmu-priv.h>
 
 #include "kgsl_mmu.h"
 

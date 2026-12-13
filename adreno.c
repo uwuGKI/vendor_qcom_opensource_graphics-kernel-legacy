@@ -16,8 +16,8 @@
 #include <linux/msm_kgsl.h>
 #include <linux/regulator/consumer.h>
 #include <linux/nvmem-consumer.h>
-#include <linux/qcom_scm.h>
-#include <linux/soc/qcom/mdt_loader.h>
+#include <platform/linux/qcom_scm.h>
+#include <platform/linux/soc/qcom/mdt_loader.h>
 #include <linux/vmalloc.h>
 
 #include <asm/dma-no-linear.h>

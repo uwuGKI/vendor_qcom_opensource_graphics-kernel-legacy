@@ -9,7 +9,7 @@
 #include <linux/math64.h>
 #include <linux/msm_adreno_devfreq.h>
 #include <linux/of.h>
-#include <linux/qcom_scm.h>
+#include <platform/linux/qcom_scm.h>
 #include <linux/qtee_shmbridge.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
