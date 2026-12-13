@@ -4,16 +4,18 @@
  */
 
 #include <linux/kthread.h>
-#include <linux/notifier.h>
+#include <linux/mm.h>
+#include <linux/mm_inline.h>
 #include <linux/pagevec.h>
+#include <linux/shrinker.h>
 #include <linux/shmem_fs.h>
 #include <linux/swap.h>
 
 #include "kgsl_reclaim.h"
 #include "kgsl_sharedmem.h"
 
-static struct notifier_block kgsl_reclaim_nb;
 static bool kgsl_reclaim;
+static atomic_t reclaim_budget = ATOMIC_INIT(0);
 
 /*
  * Reclaiming excessive number of pages from a process will impact launch
@@ -195,32 +197,55 @@ ssize_t kgsl_proc_max_reclaim_limit_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", kgsl_reclaim_max_page_limit);
 }
 
+/* page_evictable() is private to mm/internal.h in the target kernel. */
+static bool kgsl_page_evictable(struct page *page)
+{
+	bool evictable;
+
+	rcu_read_lock();
+	evictable = !mapping_unevictable(page_mapping(page)) && !PageMlocked(page);
+	rcu_read_unlock();
+	return evictable;
+}
+
 static void kgsl_release_page_vec(struct pagevec *pvec)
 {
-	check_move_unevictable_pages(pvec->pages, pvec->nr);
+	int i;
+
+	/*
+	 * Adapt mm/vmscan.c's unevictable rescue using the exported lruvec
+	 * lookup. Clearing PageLRU pins the page's memcg until the lock is
+	 * held, as in lock_page_lruvec(). Keep all LRU and memcg accounting.
+	 */
+	for (i = 0; i < pvec->nr; i++) {
+		struct page *page = pvec->pages[i];
+		struct lruvec *lruvec;
+
+		if (PageTransTail(page) || !TestClearPageLRU(page))
+			continue;
+		lruvec = page_to_lruvec(page, page_pgdat(page));
+		spin_lock_irq(&lruvec->lru_lock);
+		if (kgsl_page_evictable(page) && PageUnevictable(page)) {
+			del_page_from_lru_list(page, lruvec);
+			ClearPageUnevictable(page);
+			add_page_to_lru_list(page, lruvec);
+			__count_vm_events(UNEVICTABLE_PGRESCUED,
+					thp_nr_pages(page));
+		}
+		__count_vm_events(UNEVICTABLE_PGSCANNED, thp_nr_pages(page));
+		SetPageLRU(page);
+		spin_unlock_irq(&lruvec->lru_lock);
+	}
 	__pagevec_release(pvec);
 }
 
-static int kgsl_reclaim_callback(struct notifier_block *nb,
-		unsigned long pid, void *data)
+static unsigned int kgsl_reclaim_process(struct kgsl_process_private *process,
+		unsigned int budget)
 {
-	struct kgsl_process_private *p, *process = NULL;
 	struct kgsl_mem_entry *entry;
 	struct kgsl_memdesc *memdesc;
-	int valid_entry, next = 0, ret = NOTIFY_OK;
-
-	spin_lock(&kgsl_driver.proclist_lock);
-	list_for_each_entry(p, &kgsl_driver.process_list, list) {
-		if ((unsigned long)p->pid == pid) {
-			if (kgsl_process_private_get(p))
-				process = p;
-			break;
-		}
-	}
-	spin_unlock(&kgsl_driver.proclist_lock);
-
-	if (!process)
-		return ret;
+	unsigned int reclaimed = 0;
+	int valid_entry, next = 0;
 
 	/*
 	 * If we do not get the lock here, it means that the buffers are
@@ -228,9 +253,9 @@ static int kgsl_reclaim_callback(struct notifier_block *nb,
 	 * return empty handed once the lock is acquired.
 	 */
 	if (!mutex_trylock(&process->reclaim_lock))
-		goto done;
+		return 0;
 
-	for ( ; ; ) {
+	while (reclaimed < budget) {
 
 		if (atomic_read(&process->reclaimed_page_count) >=
 				kgsl_reclaim_max_page_limit)
@@ -280,8 +305,8 @@ static int kgsl_reclaim_callback(struct notifier_block *nb,
 			 * Pages that are first allocated are by default added
 			 * to unevictable list. To reclaim them, we first clear
 			 * the AS_UNEVICTABLE flag of the shmem file address
-			 * space thus check_move_unevictable_pages() places
-			 * them on the evictable list.
+			 * space before kgsl_release_page_vec() rescues them
+			 * onto the evictable list.
 			 *
 			 * Once reclaim is done, hint that further shmem
 			 * allocations will have to be on the unevictable list.
@@ -303,29 +328,87 @@ static int kgsl_reclaim_callback(struct notifier_block *nb,
 
 			memdesc->priv |= KGSL_MEMDESC_RECLAIMED;
 
-			ret = reclaim_address_space
-				(memdesc->shmem_filp->f_mapping, data);
+			reclaim_shmem_address_space(memdesc->shmem_filp->f_mapping);
 
 			mapping_set_unevictable(memdesc->shmem_filp->f_mapping);
 			memdesc->reclaimed_page_count += memdesc->page_count;
 			atomic_add(memdesc->page_count,
 					&process->reclaimed_page_count);
+			reclaimed += memdesc->page_count;
 		}
 
 		kgsl_mem_entry_put(entry);
 
-		if (ret == NOTIFY_DONE)
-			break;
-
 		next++;
 	}
-	if (next)
+	if (reclaimed)
 		clear_bit(KGSL_PROC_PINNED_STATE, &process->state);
 	mutex_unlock(&process->reclaim_lock);
-done:
-	kgsl_process_private_put(process);
-	return NOTIFY_OK;
+	return reclaimed;
 }
+
+static void kgsl_reclaim_background_work(struct work_struct *work)
+{
+	LIST_HEAD(candidates);
+	struct kgsl_process_private *process, *next;
+	unsigned int budget = atomic_xchg(&reclaim_budget, 0);
+
+	spin_lock(&kgsl_driver.proclist_lock);
+	list_for_each_entry(process, &kgsl_driver.process_list, list) {
+		if (!test_bit(KGSL_PROC_STATE, &process->state) &&
+				kgsl_process_private_get(process))
+			list_add_tail(&process->reclaim_list, &candidates);
+	}
+	spin_unlock(&kgsl_driver.proclist_lock);
+
+	list_for_each_entry_safe(process, next, &candidates, reclaim_list) {
+		if (budget)
+			budget -= min(budget, kgsl_reclaim_process(process, budget));
+		list_del(&process->reclaim_list);
+		kgsl_process_private_put(process);
+	}
+}
+
+static DECLARE_WORK(reclaim_work, kgsl_reclaim_background_work);
+
+static unsigned long kgsl_reclaim_count(struct shrinker *shrinker,
+		struct shrink_control *sc)
+{
+	struct kgsl_process_private *process;
+	unsigned long count = 0;
+
+	if (!current_is_kswapd())
+		return 0;
+
+	spin_lock(&kgsl_driver.proclist_lock);
+	list_for_each_entry(process, &kgsl_driver.process_list, list) {
+		u32 limit = READ_ONCE(kgsl_reclaim_max_page_limit);
+		u32 reclaimed = atomic_read(&process->reclaimed_page_count);
+
+		if (!test_bit(KGSL_PROC_STATE, &process->state) && reclaimed < limit)
+			count += limit - reclaimed;
+	}
+	spin_unlock(&kgsl_driver.proclist_lock);
+	return count;
+}
+
+static unsigned long kgsl_reclaim_scan(struct shrinker *shrinker,
+		struct shrink_control *sc)
+{
+	if (current_is_kswapd()) {
+		atomic_set(&reclaim_budget, min_t(unsigned long, sc->nr_to_scan, INT_MAX));
+		kgsl_schedule_work(&reclaim_work);
+	}
+
+	/* The worker, not this callback, can unmap GPU pages and reclaim shmem. */
+	return 0;
+}
+
+static struct shrinker kgsl_reclaim_shrinker = {
+	.count_objects = kgsl_reclaim_count,
+	.scan_objects = kgsl_reclaim_scan,
+	.seeks = DEFAULT_SEEKS,
+};
 
 void kgsl_reclaim_proc_private_init(struct kgsl_process_private *process)
 {
@@ -340,16 +423,22 @@ void kgsl_reclaim_proc_private_init(struct kgsl_process_private *process)
 
 int kgsl_reclaim_init(struct kgsl_device *device)
 {
+	int ret;
+
 	if (!(device->flags & KGSL_FLAG_PROCESS_RECLAIM))
 		return 0;
 
-	kgsl_reclaim = true;
-
-	kgsl_reclaim_nb.notifier_call = kgsl_reclaim_callback;
-	return proc_reclaim_notifier_register(&kgsl_reclaim_nb);
+	ret = register_shrinker(&kgsl_reclaim_shrinker);
+	if (!ret)
+		kgsl_reclaim = true;
+	return ret;
 }
 
 void kgsl_reclaim_close(void)
 {
-	proc_reclaim_notifier_unregister(&kgsl_reclaim_nb);
+	if (kgsl_reclaim) {
+		unregister_shrinker(&kgsl_reclaim_shrinker);
+		cancel_work_sync(&reclaim_work);
+		kgsl_reclaim = false;
+	}
 }

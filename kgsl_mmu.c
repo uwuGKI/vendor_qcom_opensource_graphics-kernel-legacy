@@ -745,6 +745,9 @@ int kgsl_mmu_probe(struct kgsl_device *device)
 
 	for (i = 0; i < ARRAY_SIZE(kgsl_mmu_subtypes); i++) {
 		ret = kgsl_mmu_subtypes[i].ops->probe(device);
+		/* A630 must never fall back to physical GPU addresses on failure. */
+		if (ret && kgsl_mmu_subtypes[i].type == KGSL_MMU_TYPE_IOMMU)
+			return ret;
 
 		if (ret == 0) {
 			mmu->type = kgsl_mmu_subtypes[i].type;

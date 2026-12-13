@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/scatterlist.h>
 #include <linux/swap.h>
+#include <linux/vmalloc.h>
 
 #include "kgsl_device.h"
 #include "kgsl_pool.h"
@@ -215,7 +216,8 @@ void kgsl_pool_free_pages(struct page **pages, unsigned int pcount)
 	if (pages == NULL || pcount == 0)
 		return;
 
-	if (WARN(!kern_addr_valid((unsigned long)pages),
+	if (WARN(!(is_vmalloc_addr(pages) ? vmalloc_to_page(pages) != NULL :
+			virt_addr_valid(pages)),
 		"Address of pages=%pK is not valid\n", pages))
 		return;
 
@@ -225,11 +227,16 @@ void kgsl_pool_free_pages(struct page **pages, unsigned int pcount)
 		 */
 		struct page *p = pages[i];
 
-		if (WARN(!kern_addr_valid((unsigned long)p),
+		if (WARN((unsigned long)p < VMEMMAP_START ||
+			(unsigned long)p >= VMEMMAP_END ||
+			((unsigned long)p - VMEMMAP_START) % sizeof(*p) ||
+			!pfn_valid(page_to_pfn(p)),
 			"Address of page=%pK is not valid\n", p))
 			return;
 
-		i += 1 << compound_order(p);
+		if (WARN_ON_ONCE((1U << compound_order(p)) > pcount - i))
+			return;
+		i += 1U << compound_order(p);
 		kgsl_pool_free_page(p);
 	}
 }
@@ -355,8 +362,6 @@ done:
 		pcount++;
 	}
 
-	mod_node_page_state(page_pgdat(page), NR_UNRECLAIMABLE_PAGES,
-					(1 << order));
 	return pcount;
 
 eagain:
@@ -375,9 +380,6 @@ void kgsl_pool_free_page(struct page *page)
 		return;
 
 	page_order = compound_order(page);
-
-	mod_node_page_state(page_pgdat(page), NR_UNRECLAIMABLE_PAGES,
-					-(1 << page_order));
 
 	if (!kgsl_pool_max_pages ||
 			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
@@ -532,7 +534,7 @@ static void kgsl_of_get_mempools(struct device_node *parent)
 	 * low memory configuration is not specified
 	 * then fallback to default pool configuration.
 	 */
-	if (totalram_pages < (SZ_2G >> PAGE_SHIFT))
+	if (totalram_pages() < (SZ_2G >> PAGE_SHIFT))
 		node = of_find_compatible_node(parent, NULL,
 				"qcom,gpu-mempools-lowmem");
 
@@ -571,4 +573,3 @@ void kgsl_exit_page_pools(void)
 	/* Unregister shrinker */
 	unregister_shrinker(&kgsl_pool_shrinker);
 }
-

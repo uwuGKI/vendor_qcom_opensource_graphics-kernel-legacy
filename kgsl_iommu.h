@@ -5,6 +5,8 @@
 #ifndef __KGSL_IOMMU_H
 #define __KGSL_IOMMU_H
 
+#include <linux/adreno-smmu-priv.h>
+
 #include "kgsl_mmu.h"
 
 /*
@@ -95,6 +97,7 @@ enum kgsl_iommu_context_id {
  */
 struct kgsl_iommu_context {
 	struct device *dev;
+	struct adreno_smmu_priv adreno_smmu;
 	const char *name;
 	enum kgsl_iommu_context_id id;
 	unsigned int cb_num;
@@ -143,6 +146,12 @@ struct kgsl_iommu {
  */
 struct kgsl_iommu_pt {
 	struct iommu_domain *domain;
+	struct io_pgtable_ops *ops;
+	struct qcom_io_pgtable_info info;
+	struct iommu_domain *flush_domain;
+	struct kgsl_pagetable *parent_pt;
+	bool ttbr0_enabled;
+	unsigned int cache_flags;
 	u64 ttbr0;
 	u32 contextidr;
 	bool attached;
