@@ -7,6 +7,7 @@
 #define __KGSL_PWRSCALE_H
 
 #include <linux/msm_adreno_devfreq.h>
+#include "governor.h"
 #include "kgsl_pwrctrl.h"
 
 /* devfreq governor call window in usec */
@@ -96,6 +97,7 @@ struct kgsl_pwrscale {
 	char last_governor[DEVFREQ_NAME_LEN];
 	struct kgsl_power_stats accum_stats;
 	bool enabled;
+	bool closing;
 	ktime_t time;
 	s64 on_time;
 	s64 freq_change_time;
@@ -109,6 +111,11 @@ struct kgsl_pwrscale {
 	int popp_level;
 	unsigned long popp_state;
 	struct thermal_cooling_device *cooling_dev;
+	int (*opp_notifier_call)(struct notifier_block *, unsigned long, void *);
+	bool opp_notifier_registered;
+	bool qos_max_registered;
+	bool qos_min_registered;
+	bool bus_opp_table;
 	bool ctxt_aware_enable;
 	unsigned int ctxt_aware_target_pwrlevel;
 	unsigned int ctxt_aware_busy_penalty;

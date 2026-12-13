@@ -1,349 +1,270 @@
-// SPDX-License-Identifier: GPL-2.0-only
 /*
+ * SPDX-License-Identifier: GPL-2.0-only
+ *
+ * Adapted from governor_gpubw_mon.c:
  * Copyright (c) 2014-2020, The Linux Foundation. All rights reserved.
  * Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <linux/devfreq.h>
-#include <linux/module.h>
+#include <linux/math64.h>
 #include <linux/msm_adreno_devfreq.h>
-#include <linux/of_platform.h>
+#include <linux/of.h>
 #include <linux/slab.h>
-
-#include "devfreq_trace.h"
 #include "governor.h"
+#include "adreno_tz.h"
 
-#define MIN_BUSY                1000
-#define LONG_FLOOR              50000
-#define HIST                    5
-#define TARGET                  80
-#define CAP                     75
-#define WAIT_THRESHOLD          10
-/* AB vote is in multiple of BW_STEP Mega bytes */
-#define BW_STEP                 160
+#define HIST 5
+#define TARGET 80
+#define CAP 75
+#define WAIT_THRESHOLD 10
+#define BW_STEP 160
+#define LONG_FLOOR 50000
 
-static void _update_cutoff(struct devfreq_msm_adreno_tz_data *priv,
-					unsigned int norm_max)
+static unsigned int norm_ab_max = 300;
+
+static void gpubw_update_cutoff(struct devfreq_msm_adreno_tz_data *priv,
+		unsigned int maximum)
 {
-	int i;
+	unsigned int i;
 
-	priv->bus.max = norm_max;
+	priv->bus.max = maximum;
 	for (i = 0; i < priv->bus.num; i++) {
-		priv->bus.up[i] = priv->bus.p_up[i] * norm_max / 100;
-		priv->bus.down[i] = priv->bus.p_down[i] * norm_max / 100;
+		priv->bus.up[i] = div_s64((s64)priv->bus.p_up[i] * maximum, 100);
+		priv->bus.down[i] = div_s64((s64)priv->bus.p_down[i] * maximum, 100);
 	}
 }
 
-static inline int devfreq_get_freq_level(struct devfreq *devfreq,
-	unsigned long freq)
-{
-	int lev;
-
-	for (lev = 0; lev < devfreq->profile->max_state; lev++)
-		if (freq == devfreq->profile->freq_table[lev])
-			return lev;
-
-	return -EINVAL;
-}
-
-static ssize_t cur_ab_show(struct device *dev,
-	struct device_attribute *attr,
-	char *buf)
+static ssize_t cur_ab_show(struct device *dev, struct device_attribute *attr,
+		char *buf)
 {
 	struct devfreq *df = to_devfreq(dev);
-	struct msm_busmon_extended_profile *bus_profile = container_of(
-					(df->profile),
-					struct msm_busmon_extended_profile,
-					profile);
+	struct msm_busmon_extended_profile *profile = container_of(df->profile,
+			struct msm_busmon_extended_profile, profile);
 
-	return scnprintf(buf, PAGE_SIZE, "%llu\n", bus_profile->ab_mbytes);
+	return sysfs_emit(buf, "%lu\n", profile->ab_mbytes);
 }
 
 static ssize_t sampling_interval_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct devfreq *df = to_devfreq(dev);
-	struct msm_busmon_extended_profile *bus_profile = container_of(
-					(df->profile),
-					struct msm_busmon_extended_profile,
-					profile);
+	struct msm_busmon_extended_profile *profile = container_of(df->profile,
+			struct msm_busmon_extended_profile, profile);
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", bus_profile->sampling_ms);
+	return sysfs_emit(buf, "%u\n", profile->sampling_ms);
 }
 
 static ssize_t sampling_interval_store(struct device *dev,
-		struct device_attribute *attr,
-		const char *buf, size_t count)
+		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct devfreq *df = to_devfreq(dev);
-	struct msm_busmon_extended_profile *bus_profile = container_of(
-					(df->profile),
-					struct msm_busmon_extended_profile,
-					profile);
+	struct msm_busmon_extended_profile *profile = container_of(df->profile,
+			struct msm_busmon_extended_profile, profile);
 	u32 value;
-	int ret;
+	int ret = kstrtou32(buf, 0, &value);
 
-	ret = kstrtou32(buf, 0, &value);
 	if (ret)
 		return ret;
-
-	bus_profile->sampling_ms = value;
-
+	mutex_lock(&df->lock);
+	profile->sampling_ms = value;
+	mutex_unlock(&df->lock);
 	return count;
 }
 
 static DEVICE_ATTR_RW(sampling_interval);
 static DEVICE_ATTR_RO(cur_ab);
 
-static const struct device_attribute *gpubw_attr_list[] = {
-	&dev_attr_sampling_interval,
-	&dev_attr_cur_ab,
-	NULL
+static struct attribute *gpubw_attrs[] = {
+	&dev_attr_sampling_interval.attr,
+	&dev_attr_cur_ab.attr,
+	NULL,
 };
 
-static int devfreq_gpubw_get_target(struct devfreq *df,
-		unsigned long *freq)
+static const struct attribute_group gpubw_attr_group = {
+	.attrs = gpubw_attrs,
+};
+
+static void gpubw_reset(struct devfreq_msm_adreno_tz_data *priv)
 {
-
-	struct devfreq_msm_adreno_tz_data *priv = df->data;
-	struct msm_busmon_extended_profile *bus_profile = container_of(
-			(df->profile),
-			struct msm_busmon_extended_profile,
-			profile);
-	struct devfreq_dev_status *stats = &df->last_status;
-	struct xstats b;
-	int result;
-	int level = 0;
-	int act_level;
-	int norm_max_cycles;
-	int norm_cycles;
-	int wait_active_percent;
-	int gpu_percent;
-	/*
-	 * Normalized AB should at max usage be the gpu_bimc frequency in MHz.
-	 * Start with a reasonable value and let the system push it up to max.
-	 */
-	static int norm_ab_max = 300;
-	int norm_ab;
-	unsigned long ab_mbytes = 0;
-
-	if (priv == NULL)
-		return 0;
-
-	stats->private_data = &b;
-
-	result = devfreq_update_stats(df);
-
-	*freq = stats->current_frequency;
-
-	priv->bus.total_time += stats->total_time;
-	priv->bus.gpu_time += stats->busy_time;
-	priv->bus.ram_time += b.ram_time;
-	priv->bus.ram_wait += b.ram_wait;
-
-	level = devfreq_get_freq_level(df, stats->current_frequency);
-
-	if (priv->bus.total_time < bus_profile->sampling_ms)
-		return result;
-
-	norm_max_cycles = (unsigned int)(priv->bus.ram_time) /
-			(unsigned int) priv->bus.total_time;
-	norm_cycles = (unsigned int)(priv->bus.ram_time + priv->bus.ram_wait) /
-			(unsigned int) priv->bus.total_time;
-
-	if (priv->bus.ram_wait == 0)
-		wait_active_percent = 0;
-	else if (priv->bus.ram_time == 0)
-		wait_active_percent = 100;
-	else
-		wait_active_percent = (100 * (unsigned int)priv->bus.ram_wait) /
-				(unsigned int) priv->bus.ram_time;
-
-	gpu_percent = (100 * (unsigned int)priv->bus.gpu_time) /
-			(unsigned int) priv->bus.total_time;
-
-	/*
-	 * If there's a new high watermark, update the cutoffs and send the
-	 * FAST hint, provided that we are using a floating watermark.
-	 * Otherwise check the current value against the current
-	 * cutoffs.
-	 */
-	if (norm_max_cycles > priv->bus.max && priv->bus.floating) {
-		_update_cutoff(priv, norm_max_cycles);
-		bus_profile->flag = DEVFREQ_FLAG_FAST_HINT;
-	} else {
-		/* GPU votes for IB not AB so don't under vote the system */
-		norm_cycles = (100 * norm_cycles) / TARGET;
-		act_level = priv->bus.index[level] + b.mod;
-		act_level = (act_level < 0) ? 0 : act_level;
-		act_level = (act_level >= priv->bus.num) ?
-		(priv->bus.num - 1) : act_level;
-		if ((norm_cycles > priv->bus.up[act_level] ||
-				wait_active_percent > WAIT_THRESHOLD) &&
-				gpu_percent > CAP)
-			bus_profile->flag = DEVFREQ_FLAG_FAST_HINT;
-		else if (norm_cycles < priv->bus.down[act_level] && level)
-			bus_profile->flag = DEVFREQ_FLAG_SLOW_HINT;
-	}
-
-	/* Calculate the AB vote based on bus width if defined */
-	if (priv->bus.width) {
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
-		/* Calculate AB in Mega Bytes and roundup in BW_STEP */
-		ab_mbytes = (norm_ab * priv->bus.width * 1000000ULL) >> 20;
-		bus_profile->ab_mbytes = roundup(ab_mbytes, BW_STEP);
-	} else if (bus_profile->flag) {
-		/* Re-calculate the AB percentage for a new IB vote */
-		norm_ab =  (unsigned int)priv->bus.ram_time /
-			(unsigned int) priv->bus.total_time;
-		if (norm_ab > norm_ab_max)
-			norm_ab_max = norm_ab;
-		bus_profile->percent_ab = (100 * norm_ab) / norm_ab_max;
-	}
-
 	priv->bus.total_time = 0;
 	priv->bus.gpu_time = 0;
 	priv->bus.ram_time = 0;
 	priv->bus.ram_wait = 0;
-
-	return result;
 }
 
-static int gpubw_start(struct devfreq *devfreq)
+static int gpubw_target(struct devfreq *df, unsigned long *freq)
 {
-	struct devfreq_msm_adreno_tz_data *priv;
+	struct devfreq_msm_adreno_tz_data *priv = df->data;
+	struct msm_busmon_extended_profile *profile = container_of(df->profile,
+			struct msm_busmon_extended_profile, profile);
+	struct devfreq_dev_status *stats = &df->last_status;
+	struct xstats bus = {};
+	u64 maximum, cycles, wait, gpu, ab;
+	unsigned int level;
+	int ret, active;
 
-	struct msm_busmon_extended_profile *bus_profile = container_of(
-					(devfreq->profile),
-					struct msm_busmon_extended_profile,
-					profile);
-	unsigned int t1, t2 = 2 * HIST;
-	int i, bus_size;
-
-
-	devfreq->data = bus_profile->private_data;
-	priv = devfreq->data;
-
-	bus_size = sizeof(u32) * priv->bus.num;
-	priv->bus.up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.down = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_up = kzalloc(bus_size, GFP_KERNEL);
-	priv->bus.p_down = kzalloc(bus_size, GFP_KERNEL);
-	if (priv->bus.up == NULL || priv->bus.down == NULL ||
-		priv->bus.p_up == NULL || priv->bus.p_down == NULL)
-		return -ENOMEM;
-
-	/* Set up the cut-over percentages for the bus calculation. */
-	for (i = 0; i < priv->bus.num; i++) {
-		t1 = (u32)(100 * priv->bus.ib[i]) /
-				(u32)priv->bus.ib[priv->bus.num - 1];
-		priv->bus.p_up[i] = t1 - HIST;
-		priv->bus.p_down[i] = t2 - 2 * HIST;
-		t2 = t1;
-	}
-	/* Set the upper-most and lower-most bounds correctly. */
-	priv->bus.p_down[0] = 0;
-	priv->bus.p_down[1] = (priv->bus.p_down[1] > (2 * HIST)) ?
-				priv->bus.p_down[1] : (2 * HIST);
-	if (priv->bus.num >= 1)
-		priv->bus.p_up[priv->bus.num - 1] = 100;
-	_update_cutoff(priv, priv->bus.max);
-
-	bus_profile->sampling_ms = LONG_FLOOR;
-
-	for (i = 0; gpubw_attr_list[i] != NULL; i++)
-		device_create_file(&devfreq->dev, gpubw_attr_list[i]);
-
-	return 0;
-}
-
-static int gpubw_stop(struct devfreq *devfreq)
-{
-	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
-	int i;
-
-	for (i = 0; gpubw_attr_list[i] != NULL; i++)
-		device_remove_file(&devfreq->dev, gpubw_attr_list[i]);
-
-	if (priv) {
-		kfree(priv->bus.up);
-		kfree(priv->bus.down);
-		kfree(priv->bus.p_up);
-		kfree(priv->bus.p_down);
-	}
-	devfreq->data = NULL;
-	return 0;
-}
-
-static int devfreq_gpubw_event_handler(struct devfreq *devfreq,
-				unsigned int event, void *data)
-{
-	int result = 0;
-	unsigned long freq;
-	struct device_node *node = devfreq->dev.parent->of_node;
-
-	/*
-	 * We want to restrict this governor be set only for
-	 * gpu devfreq devices.
-	 */
-	if (!of_device_is_compatible(node, "qcom,kgsl-busmon"))
+	if (!priv)
+		return -ENODEV;
+	stats->private_data = &bus;
+	ret = devfreq_update_stats(df);
+	stats->private_data = NULL;
+	if (ret)
+		return ret;
+	*freq = stats->current_frequency;
+	for (level = 0; level < df->profile->max_state; level++)
+		if (df->profile->freq_table[level] == *freq)
+			break;
+	if (level == df->profile->max_state)
 		return -EINVAL;
 
-	mutex_lock(&devfreq->lock);
-	freq = devfreq->previous_freq;
-	switch (event) {
-	case DEVFREQ_GOV_START:
-		result = gpubw_start(devfreq);
-		break;
-	case DEVFREQ_GOV_STOP:
-		result = gpubw_stop(devfreq);
-		break;
-	case DEVFREQ_GOV_RESUME:
-		/* TODO ..... */
-		/* ret = update_devfreq(devfreq); */
-		break;
-	case DEVFREQ_GOV_SUSPEND:
-		{
-			struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
-			if (priv) {
-				priv->bus.total_time = 0;
-				priv->bus.gpu_time = 0;
-				priv->bus.ram_time = 0;
-			}
-		}
-		break;
-	default:
-		result = 0;
-		break;
+	priv->bus.total_time += stats->total_time;
+	priv->bus.gpu_time += stats->busy_time;
+	priv->bus.ram_time += bus.ram_time;
+	priv->bus.ram_wait += bus.ram_wait;
+	if (!priv->bus.total_time || priv->bus.total_time < profile->sampling_ms)
+		return 0;
+
+	maximum = div64_u64(priv->bus.ram_time, priv->bus.total_time);
+	cycles = div64_u64(priv->bus.ram_time + priv->bus.ram_wait,
+			priv->bus.total_time);
+	wait = !priv->bus.ram_wait ? 0 : !priv->bus.ram_time ? 100 :
+		div64_u64(priv->bus.ram_wait * 100, priv->bus.ram_time);
+	gpu = div64_u64(priv->bus.gpu_time * 100, priv->bus.total_time);
+
+	if (maximum > priv->bus.max && priv->bus.floating) {
+		gpubw_update_cutoff(priv, min_t(u64, maximum, U32_MAX));
+		profile->flag = DEVFREQ_FLAG_FAST_HINT;
+	} else {
+		cycles = div64_u64(cycles * 100, TARGET);
+		active = clamp_t(int, priv->bus.index[level] + bus.mod,
+				0, priv->bus.num - 1);
+		if ((cycles > priv->bus.up[active] || wait > WAIT_THRESHOLD) && gpu > CAP)
+			profile->flag = DEVFREQ_FLAG_FAST_HINT;
+		else if (cycles < priv->bus.down[active] && level)
+			profile->flag = DEVFREQ_FLAG_SLOW_HINT;
 	}
-	mutex_unlock(&devfreq->lock);
-	return result;
+
+	ab = div64_u64(priv->bus.ram_time, priv->bus.total_time);
+	if (priv->bus.width) {
+		profile->ab_mbytes = roundup((ab * priv->bus.width * 1000000ULL) >> 20,
+				(u64)BW_STEP);
+	} else if (profile->flag) {
+		norm_ab_max = max_t(u64, norm_ab_max, ab);
+		profile->percent_ab = div64_u64(ab * 100, norm_ab_max);
+	}
+	gpubw_reset(priv);
+	return 0;
 }
 
-static struct devfreq_governor devfreq_gpubw = {
-	.name = "gpubw_mon",
-	.get_target_freq = devfreq_gpubw_get_target,
-	.event_handler = devfreq_gpubw_event_handler,
-};
-
-static int __init devfreq_gpubw_init(void)
+static void gpubw_free(struct devfreq_msm_adreno_tz_data *priv)
 {
-	return devfreq_add_governor(&devfreq_gpubw);
+	kfree(priv->bus.up);
+	priv->bus.up = NULL;
+	kfree(priv->bus.down);
+	priv->bus.down = NULL;
+	kfree(priv->bus.p_up);
+	priv->bus.p_up = NULL;
+	kfree(priv->bus.p_down);
+	priv->bus.p_down = NULL;
 }
-subsys_initcall(devfreq_gpubw_init);
 
-static void __exit devfreq_gpubw_exit(void)
+static int gpubw_start(struct devfreq *df)
 {
+	struct msm_busmon_extended_profile *profile = container_of(df->profile,
+			struct msm_busmon_extended_profile, profile);
+	struct devfreq_msm_adreno_tz_data *priv = profile->private_data;
+	u32 previous = 2 * HIST;
+	unsigned int i;
 	int ret;
 
-	ret = devfreq_remove_governor(&devfreq_gpubw);
+	if (!priv || !priv->bus.num || !priv->bus.ib[priv->bus.num - 1])
+		return -EINVAL;
+	priv->bus.up = kcalloc(priv->bus.num, sizeof(*priv->bus.up), GFP_KERNEL);
+	priv->bus.down = kcalloc(priv->bus.num, sizeof(*priv->bus.down), GFP_KERNEL);
+	priv->bus.p_up = kcalloc(priv->bus.num, sizeof(*priv->bus.p_up), GFP_KERNEL);
+	priv->bus.p_down = kcalloc(priv->bus.num, sizeof(*priv->bus.p_down), GFP_KERNEL);
+	if (!priv->bus.up || !priv->bus.down || !priv->bus.p_up || !priv->bus.p_down) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	for (i = 0; i < priv->bus.num; i++) {
+		u32 percent = div64_u64(100 * priv->bus.ib[i], priv->bus.ib[priv->bus.num - 1]);
+
+		priv->bus.p_up[i] = max_t(int, (int)percent - HIST, 0);
+		priv->bus.p_down[i] = max_t(int, (int)previous - 2 * HIST, 0);
+		previous = percent;
+	}
+	priv->bus.p_down[0] = 0;
+	if (priv->bus.num > 1)
+		priv->bus.p_down[1] = max_t(s32, priv->bus.p_down[1], 2 * HIST);
+	priv->bus.p_up[priv->bus.num - 1] = 100;
+	gpubw_update_cutoff(priv, priv->bus.max);
+	gpubw_reset(priv);
+	norm_ab_max = 300;
+	profile->sampling_ms = LONG_FLOOR;
+	ret = sysfs_create_group(&df->dev.kobj, &gpubw_attr_group);
 	if (ret)
-		pr_err("%s: failed remove governor %d\n", __func__, ret);
-
+		goto free;
+	df->data = priv;
+	return 0;
+free:
+	gpubw_free(priv);
+	return ret;
 }
-module_exit(devfreq_gpubw_exit);
 
-MODULE_DESCRIPTION("GPU bus bandwidth voting driver. Uses VBIF counters");
-MODULE_LICENSE("GPL v2");
+static int gpubw_event(struct devfreq *df, unsigned int event, void *data)
+{
+	if (!of_device_is_compatible(df->dev.parent->of_node, "qcom,kgsl-busmon"))
+		return -EINVAL;
+	switch (event) {
+	case DEVFREQ_GOV_START:
+		return gpubw_start(df);
+	case DEVFREQ_GOV_STOP:
+		if (df->data) {
+			sysfs_remove_group(&df->dev.kobj, &gpubw_attr_group);
+			gpubw_free(df->data);
+			df->data = NULL;
+		}
+		return 0;
+	case DEVFREQ_GOV_SUSPEND:
+		if (df->data)
+			gpubw_reset(df->data);
+		return 0;
+	default:
+		return 0;
+	}
+}
 
+static struct devfreq_governor gpubw_gov = {
+	.name = "gpubw_mon",
+	.flags = DEVFREQ_GOV_FLAG_IRQ_DRIVEN,
+	.get_target_freq = gpubw_target,
+	.event_handler = gpubw_event,
+};
+
+/* The bus devfreq owns its allocations across GPU governor switches. */
+void adreno_gpubw_reset(struct devfreq *df)
+{
+	struct msm_busmon_extended_profile *profile;
+
+	if (!df)
+		return;
+	mutex_lock(&df->lock);
+	if (df->governor == &gpubw_gov && df->data) {
+		profile = container_of(df->profile,
+			struct msm_busmon_extended_profile, profile);
+		gpubw_reset(df->data);
+		profile->flag = 0;
+	}
+	mutex_unlock(&df->lock);
+}
+
+int adreno_gpubw_register(void)
+{
+	return devfreq_add_governor(&gpubw_gov);
+}
+
+void adreno_gpubw_unregister(void)
+{
+	WARN_ON(devfreq_remove_governor(&gpubw_gov));
+}
