@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
-ccflags-y += -I$(src)
+ccflags-y += -I$(src) -I$(src)/include -I$(srctree)/drivers/devfreq
+ccflags-$(CONFIG_QCOM_KGSL_IOMMU) += -DCONFIG_QCOM_KGSL_IOMMU
 
 msm_kgsl_core-y = \
 	kgsl.o \
+	kgsl_bus.o \
 	kgsl_trace.o \
 	kgsl_drawobj.o \
 	kgsl_ioctl.o \
@@ -30,6 +32,8 @@ msm_adreno-y += \
 	adreno_ringbuffer.o \
 	adreno_drawctxt.o \
 	adreno_dispatch.o \
+	adreno_tz.o \
+	adreno_gpubw.o \
 	adreno_snapshot.o \
 	adreno_trace.o \
 	adreno_a3xx.o \
@@ -52,8 +56,8 @@ msm_adreno-$(CONFIG_DEBUG_FS) += adreno_debugfs.o adreno_profile.o
 msm_adreno-$(CONFIG_COMPAT) += adreno_compat.o
 msm_adreno-$(CONFIG_CORESIGHT_ADRENO) += adreno_coresight.o
 
-msm_kgsl_core-objs = $(msm_kgsl_core-y)
-msm_adreno-objs = $(msm_adreno-y)
+msm_kgsl_core_legacy-objs = $(msm_kgsl_core-y)
+msm_adreno_legacy-objs = $(msm_adreno-y)
 
-obj-$(CONFIG_QCOM_KGSL) += msm_kgsl_core.o
-obj-$(CONFIG_QCOM_KGSL) += msm_adreno.o
+obj-m += msm_kgsl_core_legacy.o
+obj-m += msm_adreno_legacy.o
