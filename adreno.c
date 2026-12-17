@@ -1912,7 +1912,7 @@ int adreno_legacy_zap_load(struct adreno_device *adreno_dev, const char *name)
 	ret = of_property_read_string(zap, "firmware-name", &filename);
 	if (ret)
 		goto put_node;
-	ret = request_firmware_direct(&fw, filename, dev);
+	ret = request_firmware(&fw, filename, dev);
 	if (ret == -ENOENT) {
 		/* The retained 17.2 vendor firmware ships a split MDT image. */
 		if (snprintf(split_name, sizeof(split_name), "%s.mdt", name) >= sizeof(split_name)) {
@@ -1920,7 +1920,7 @@ int adreno_legacy_zap_load(struct adreno_device *adreno_dev, const char *name)
 			goto put_node;
 		}
 		filename = split_name;
-		ret = request_firmware_direct(&fw, filename, dev);
+		ret = request_firmware(&fw, filename, dev);
 	}
 	if (ret)
 		goto put_node;
