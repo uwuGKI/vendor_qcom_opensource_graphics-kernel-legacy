@@ -751,6 +751,8 @@ struct kgsl_cpu_qos {
 	struct kgsl_device *device;
 	struct irq_affinity_notify affinity;
 	struct delayed_work expiry;
+	struct work_struct apply_work;
+	spinlock_t state_lock;
 	struct mutex lock;
 	struct completion released;
 	s32 irq_latency;
@@ -761,18 +763,35 @@ struct kgsl_cpu_qos {
 static void kgsl_cpu_qos_apply(struct kgsl_cpu_qos *qos, const struct cpumask *mask)
 {
 	struct kgsl_pwrctrl *pwr = &qos->device->pwrctrl;
+	unsigned long flags;
+	s32 irq_latency;
+	bool l2pc_active;
 	int cpu;
+
+	spin_lock_irqsave(&qos->state_lock, flags);
+	irq_latency = qos->irq_latency;
+	l2pc_active = qos->l2pc_active;
+	spin_unlock_irqrestore(&qos->state_lock, flags);
 
 	for_each_possible_cpu(cpu) {
 		s32 latency = PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
 
-		if (mask && cpumask_test_cpu(cpu, mask) && qos->irq_latency >= 0)
-			latency = qos->irq_latency;
-		if (qos->l2pc_active && cpu < 32 && (pwr->l2pc_cpus_mask & BIT(cpu)))
+		if (mask && cpumask_test_cpu(cpu, mask) && irq_latency >= 0)
+			latency = irq_latency;
+		if (l2pc_active && cpu < 32 && (pwr->l2pc_cpus_mask & BIT(cpu)))
 			latency = min_t(s32, latency, pwr->pm_qos_cpu_mask_latency);
 		if (dev_pm_qos_request_active(&qos->requests[cpu]))
 			dev_pm_qos_update_request(&qos->requests[cpu], latency);
 	}
+}
+
+static void kgsl_cpu_qos_apply_work(struct work_struct *work)
+{
+	struct kgsl_cpu_qos *qos = container_of(work, struct kgsl_cpu_qos, apply_work);
+
+	mutex_lock(&qos->lock);
+	kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(qos->device->pwrctrl.interrupt_num));
+	mutex_unlock(&qos->lock);
 }
 
 static void kgsl_qos_affinity_changed(struct irq_affinity_notify *notify,
@@ -797,13 +816,21 @@ static void kgsl_cpu_qos_expire(struct work_struct *work)
 {
 	struct kgsl_cpu_qos *qos = container_of(to_delayed_work(work),
 			struct kgsl_cpu_qos, expiry);
+	unsigned long flags;
+	bool expired = false;
 
-	mutex_lock(&qos->lock);
+	spin_lock_irqsave(&qos->state_lock, flags);
 	if (!delayed_work_pending(&qos->expiry)) {
 		qos->l2pc_active = false;
-		kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(qos->device->pwrctrl.interrupt_num));
+		expired = true;
 	}
-	mutex_unlock(&qos->lock);
+	spin_unlock_irqrestore(&qos->state_lock, flags);
+
+	if (expired) {
+		mutex_lock(&qos->lock);
+		kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(qos->device->pwrctrl.interrupt_num));
+		mutex_unlock(&qos->lock);
+	}
 }
 
 int kgsl_cpu_qos_init(struct kgsl_device *device)
@@ -816,9 +843,11 @@ int kgsl_cpu_qos_init(struct kgsl_device *device)
 		return -ENOMEM;
 	qos->device = device;
 	qos->irq_latency = PM_QOS_DEFAULT_VALUE;
+	spin_lock_init(&qos->state_lock);
 	mutex_init(&qos->lock);
 	init_completion(&qos->released);
 	INIT_DELAYED_WORK(&qos->expiry, kgsl_cpu_qos_expire);
+	INIT_WORK(&qos->apply_work, kgsl_cpu_qos_apply_work);
 	qos->affinity.notify = kgsl_qos_affinity_changed;
 	qos->affinity.release = kgsl_qos_affinity_released;
 
@@ -857,6 +886,7 @@ void kgsl_cpu_qos_close(struct kgsl_device *device)
 	irq_set_affinity_notifier(device->pwrctrl.interrupt_num, NULL);
 	wait_for_completion(&qos->released);
 	cancel_delayed_work_sync(&qos->expiry);
+	cancel_work_sync(&qos->apply_work);
 	for_each_possible_cpu(cpu)
 		dev_pm_qos_remove_request(&qos->requests[cpu]);
 	device->pwrctrl.cpu_qos = NULL;
@@ -866,32 +896,40 @@ void kgsl_cpu_qos_close(struct kgsl_device *device)
 void kgsl_cpu_qos_vote(struct kgsl_device *device, s32 latency)
 {
 	struct kgsl_cpu_qos *qos = device->pwrctrl.cpu_qos;
+	unsigned long flags;
 
 	if (!qos)
 		return;
-	mutex_lock(&qos->lock);
+	/*
+	 * Defer dev_pm_qos_update_request() out of device->mutex to avoid
+	 * AB-BA deadlock with devfreq's dev_pm_qos_mtx -> device->mutex.
+	 */
+	spin_lock_irqsave(&qos->state_lock, flags);
 	qos->irq_latency = latency;
-	if (latency == PM_QOS_DEFAULT_VALUE) {
-		cancel_delayed_work(&qos->expiry);
+	if (latency == PM_QOS_DEFAULT_VALUE)
 		qos->l2pc_active = false;
-	}
-	kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(device->pwrctrl.interrupt_num));
-	mutex_unlock(&qos->lock);
+	spin_unlock_irqrestore(&qos->state_lock, flags);
+
+	if (latency == PM_QOS_DEFAULT_VALUE)
+		cancel_delayed_work(&qos->expiry);
+	schedule_work(&qos->apply_work);
 }
 EXPORT_SYMBOL(kgsl_cpu_qos_vote);
 
 void kgsl_pwrctrl_update_l2pc(struct kgsl_device *device, unsigned long timeout_us)
 {
 	struct kgsl_cpu_qos *qos = device->pwrctrl.cpu_qos;
+	unsigned long flags;
 	int cpu = raw_smp_processor_id();
 
 	if (!qos || cpu >= 32 || !(device->pwrctrl.l2pc_cpus_mask & BIT(cpu)))
 		return;
-	mutex_lock(&qos->lock);
+	spin_lock_irqsave(&qos->state_lock, flags);
 	qos->l2pc_active = true;
+	spin_unlock_irqrestore(&qos->state_lock, flags);
+
 	mod_delayed_work(system_wq, &qos->expiry, usecs_to_jiffies(timeout_us));
-	kgsl_cpu_qos_apply(qos, irq_get_affinity_mask(device->pwrctrl.interrupt_num));
-	mutex_unlock(&qos->lock);
+	schedule_work(&qos->apply_work);
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_update_l2pc);
 
