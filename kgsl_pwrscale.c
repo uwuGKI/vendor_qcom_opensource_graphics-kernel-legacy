@@ -952,13 +952,32 @@ static int kgsl_opp_notify(struct notifier_block *nb, unsigned long type,
 	return ret ? notifier_from_errno(ret) : original;
 }
 
+static void kgsl_qos_limit_work(struct work_struct *work)
+{
+	struct kgsl_pwrscale *pwrscale = container_of(work,
+			struct kgsl_pwrscale, qos_limit_ws);
+	struct kgsl_device *device = container_of(pwrscale,
+			struct kgsl_device, pwrscale);
+
+	if (!READ_ONCE(pwrscale->closing))
+		kgsl_pwrscale_update_limits(device);
+}
+
+/*
+ * PM QoS notifiers are called with the global dev_pm_qos_mtx held.  KGSL
+ * paths holding device->mutex call dev_pm_qos_update_request(), so applying
+ * the GPU limit synchronously from the notifier would deadlock.  Defer the
+ * update to process context instead.
+ */
 static int kgsl_qos_max_notify(struct notifier_block *nb, unsigned long val,
 		void *data)
 {
 	struct kgsl_pwrctrl *pwr = container_of(nb, struct kgsl_pwrctrl, nb_max);
 	struct kgsl_device *device = container_of(pwr, struct kgsl_device, pwrctrl);
+	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
 
-	return notifier_from_errno(kgsl_pwrscale_update_limits(device));
+	schedule_work(&pwrscale->qos_limit_ws);
+	return NOTIFY_OK;
 }
 
 static int kgsl_qos_min_notify(struct notifier_block *nb, unsigned long val,
@@ -966,8 +985,10 @@ static int kgsl_qos_min_notify(struct notifier_block *nb, unsigned long val,
 {
 	struct kgsl_pwrctrl *pwr = container_of(nb, struct kgsl_pwrctrl, nb_min);
 	struct kgsl_device *device = container_of(pwr, struct kgsl_device, pwrctrl);
+	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
 
-	return notifier_from_errno(kgsl_pwrscale_update_limits(device));
+	schedule_work(&pwrscale->qos_limit_ws);
+	return NOTIFY_OK;
 }
 
 /*
@@ -999,6 +1020,7 @@ int kgsl_pwrscale_init(struct device *dev, const char *governor)
 	pwr = &device->pwrctrl;
 	pwrscale->closing = false;
 	pwrscale->enabled = true;
+	INIT_WORK(&pwrscale->qos_limit_ws, kgsl_qos_limit_work);
 	gpu_profile = &pwrscale->gpu_profile;
 	profile = &pwrscale->gpu_profile.profile;
 
@@ -1232,9 +1254,6 @@ void kgsl_pwrscale_close(struct kgsl_device *device)
 	pwrscale->closing = true;
 	pwrscale->enabled = false;
 	mutex_unlock(&device->mutex);
-	if (pwrscale->cooling_dev)
-		devfreq_cooling_unregister(pwrscale->cooling_dev);
-	pwrscale->cooling_dev = NULL;
 	if (pwrscale->qos_min_registered)
 		dev_pm_qos_remove_notifier(&device->pdev->dev, &pwr->nb_min,
 				DEV_PM_QOS_MIN_FREQUENCY);
@@ -1243,6 +1262,10 @@ void kgsl_pwrscale_close(struct kgsl_device *device)
 		dev_pm_qos_remove_notifier(&device->pdev->dev, &pwr->nb_max,
 				DEV_PM_QOS_MAX_FREQUENCY);
 	pwrscale->qos_max_registered = false;
+	cancel_work_sync(&pwrscale->qos_limit_ws);
+	if (pwrscale->cooling_dev)
+		devfreq_cooling_unregister(pwrscale->cooling_dev);
+	pwrscale->cooling_dev = NULL;
 	if (pwrscale->opp_notifier_registered)
 		devfreq_unregister_opp_notifier(&device->pdev->dev,
 				pwrscale->devfreqptr);
